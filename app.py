@@ -931,6 +931,8 @@ async def configure_auto_kick(request):
         socket_apply_every = min(10, max(1, int(data.get("socketApplyEvery") or 1)))
         target_apply_every = min(10, max(1, int(data.get("targetApplyEvery") or 1)))
         delay_target = max(0, min(60000, int(data.get("delayTarget", 10) or 0)))
+        delay_socket_split = max(0, min(60000, int(data.get("delaySocketSplit", delay_socket) or 0)))
+        delay_target_split = max(0, min(60000, int(data.get("delayTargetSplit", delay_target) or 0)))
         target_order = str(data.get("targetOrder", "ascending") or "ascending").strip().lower()
         split = bool(data.get("split", False))
         split_timer_ms = max(0, min(600000, int(data.get("splitTimerMs", 3000) or 0)))
@@ -940,7 +942,7 @@ async def configure_auto_kick(request):
         if len(targets) > 500:
             raise ValueError("Maksimal 500 target")
         session_id = request.get("session_id")
-        AUTO_KICK_CONFIGS[session_id] = {"room":room, "targets":targets, "countdownMs":countdown_ms, "timerKickall":trigger_ms, "loop":loops, "kickLimitPerWs":limit, "delaySocket":delay_socket, "socketApplyEvery":socket_apply_every, "targetApplyEvery":target_apply_every, "delayTarget":delay_target, "targetOrder":target_order, "split":split, "splitTimerMs":max(0, min(600000, int(data.get("splitTimerMs", 3000) or 0)))}
+        AUTO_KICK_CONFIGS[session_id] = {"room":room, "targets":targets, "countdownMs":countdown_ms, "timerKickall":trigger_ms, "loop":loops, "kickLimitPerWs":limit, "delaySocket":delay_socket, "socketApplyEvery":socket_apply_every, "targetApplyEvery":target_apply_every, "delayTarget":delay_target, "delaySocketSplit":delay_socket_split, "delayTargetSplit":delay_target_split, "targetOrder":target_order, "split":split, "splitTimerMs":max(0, min(600000, int(data.get("splitTimerMs", 3000) or 0)))}
         return json_response({"ok":True,"configured":True,"room":room,"targets":len(targets),"countdownMs":countdown_ms,"timerKickall":trigger_ms})
     except Exception as exc:
         return json_response({"ok":False,"error":str(exc)}, status=400)
@@ -1064,6 +1066,8 @@ def _launch_kick_job(session_id, data):
         socket_apply_every = min(10, max(1, int(data.get("socketApplyEvery", data.get("delaySocketApplyEvery")) or 1)))
         target_apply_every = min(10, max(1, int(data.get("targetApplyEvery", data.get("delayTargetApplyEvery")) or 1)))
         delay_target = max(0, min(60000, int(data.get("delayTarget", 10) or 0)))
+        delay_socket_split = max(0, min(60000, int(data.get("delaySocketSplit", delay_socket) or 0)))
+        delay_target_split = max(0, min(60000, int(data.get("delayTargetSplit", delay_target) or 0)))
         target_order = str(data.get("targetOrder", "ascending") or "ascending").strip().lower()
         split = bool(data.get("split", False))
         split_timer_ms = max(0, min(600000, int(data.get("splitTimerMs", 3000) or 0)))
@@ -1090,7 +1094,7 @@ def _launch_kick_job(session_id, data):
         return {"ok":False,"error":"Masih ada job aktif untuk room ini","active":True,"jobIds":active_ids}, 409
     job_id = uuid.uuid4().hex[:12]
     ACTIVE_KICK_TASKS[job_key] = [job_id]
-    task = asyncio.create_task(_run_kick_job(job_id, session_id, room, list(targets), socket_entries, loops, kick_limit_per_ws, delay_socket, socket_apply_every, target_apply_every, delay_target, split, split_timer_ms))
+    task = asyncio.create_task(_run_kick_job(job_id, session_id, room, list(targets), socket_entries, loops, kick_limit_per_ws, delay_socket, socket_apply_every, target_apply_every, delay_target, delay_socket_split, delay_target_split, split, split_timer_ms))
     ACTIVE_KICK_TASK_HANDLES.setdefault(job_key, {})[job_id] = task
     def _job_done(_task):
         current = ACTIVE_KICK_TASKS.get(job_key, [])
@@ -1108,7 +1112,7 @@ def _launch_kick_job(session_id, data):
             if not ACTIVE_KICK_JOBS[job_key]:
                 ACTIVE_KICK_JOBS.pop(job_key, None)
     task.add_done_callback(_job_done)
-    return {"ok":True,"accepted":True,"jobId":job_id,"websockets":len(socket_entries),"targets":len(targets),"loop":loops,"kickLimitPerWs":kick_limit_per_ws,"delaySocket":delay_socket,"socketApplyEvery":socket_apply_every,"targetApplyEvery":target_apply_every,"delayTarget":delay_target,"targetOrder":target_order,"split":split,"splitTimerMs":split_timer_ms,"dispatch":"asyncio.gather","transport":"browser-ws-events"}, 202
+    return {"ok":True,"accepted":True,"jobId":job_id,"websockets":len(socket_entries),"targets":len(targets),"loop":loops,"kickLimitPerWs":kick_limit_per_ws,"delaySocket":delay_socket,"socketApplyEvery":socket_apply_every,"targetApplyEvery":target_apply_every,"delayTarget":delay_target,"delaySocketSplit":delay_socket_split,"delayTargetSplit":delay_target_split,"targetOrder":target_order,"split":split,"splitTimerMs":split_timer_ms,"dispatch":"asyncio.gather","transport":"browser-ws-events"}, 202
 
 @require_auth
 async def kick_loop(request):
@@ -1119,14 +1123,14 @@ async def kick_loop(request):
     body, status = _launch_kick_job(request.get("session_id"), data)
     return json_response(body, status=status)
 
-async def _run_kick_job(job_id, session_id, room, targets, socket_entries, loops, kick_limit_per_ws, delay_socket, socket_apply_every, target_apply_every, delay_target, split=False, split_timer_ms=3000):
+async def _run_kick_job(job_id, session_id, room, targets, socket_entries, loops, kick_limit_per_ws, delay_socket, socket_apply_every, target_apply_every, delay_target, delay_socket_split=None, delay_target_split=None, split=False, split_timer_ms=3000):
     # Keep worker failures observable by the frontend instead of leaving a
     # permanent RUNNING state. Cancellation is intentionally silent because
     # LOGOUT/RESET explicitly cancels the worker.
     try:
         return await _run_kick_job_impl(
             job_id, session_id, room, targets, socket_entries, loops,
-            kick_limit_per_ws, delay_socket, socket_apply_every, target_apply_every, delay_target, split, split_timer_ms
+            kick_limit_per_ws, delay_socket, socket_apply_every, target_apply_every, delay_target, delay_socket_split, delay_target_split, split, split_timer_ms
         )
     except asyncio.CancelledError:
         raise
@@ -1134,7 +1138,7 @@ async def _run_kick_job(job_id, session_id, room, targets, socket_entries, loops
         print(f"[KICK JOB ERROR] job={job_id} session={session_id[:8]} room={room!r}: {exc!r}", flush=True)
         raise
 
-async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, loops, kick_limit_per_ws, delay_socket, socket_apply_every, target_apply_every, delay_target, split=False, split_timer_ms=3000):
+async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, loops, kick_limit_per_ws, delay_socket, socket_apply_every, target_apply_every, delay_target, delay_socket_split=None, delay_target_split=None, split=False, split_timer_ms=3000):
     """Run KickAll in ordered WS groups when Split is enabled.
 
     Group 1 starts first. The split timer runs from its start, and Group 2
@@ -1142,6 +1146,8 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
     Existing per-WS writers, rate limits, and confirmation handling remain
     responsible for transport and result tracking.
     """
+    delay_socket_split = delay_socket if delay_socket_split is None else max(0, int(delay_socket_split))
+    delay_target_split = delay_target if delay_target_split is None else max(0, int(delay_target_split))
     room_key = _norm_room_key(room)
     # Cache is deliberately scoped to this kick job/session. It avoids sharing
     # payloads across users while allowing loop/replacement fan-out to reuse the
@@ -1248,9 +1254,10 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
                 result_future.cancel()
             raise
 
-    async def _fanout_socket_group(group, target, serialized_payload, is_replacement=False):
-        """Dispatch one WS group using the existing Socket Apply cadence."""
-        socket_interval = max(0, delay_socket) / 1000.0
+    async def _fanout_socket_group(group, target, serialized_payload, is_replacement=False,
+                                  delay_socket_override=None):
+        """Dispatch one WS group using its configured Socket Apply cadence."""
+        socket_interval = max(0, delay_socket if delay_socket_override is None else delay_socket_override) / 1000.0
         shard_tasks = []
         for shard_start in range(0, len(group), socket_apply_interval):
             shard = group[shard_start:shard_start + socket_apply_interval]
@@ -1286,8 +1293,10 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
         if not active:
             return 0
         serialized_payload = get_serialized_kick_payload(target)
+        phase_delay_socket = delay_socket if phase_index == 0 else delay_socket_split
         return await _fanout_socket_group(active, target, serialized_payload,
-                                          is_replacement=is_replacement)
+                                          is_replacement=is_replacement,
+                                          delay_socket_override=phase_delay_socket)
 
     async def dispatch_replacement(kicked_target):
         """Directly fan out a replacement target to all active sockets."""
@@ -1381,6 +1390,7 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
         current_phase_group_local = phase_group
         loop_no = 0
         processed_target_count = 0
+        phase_target_delay = delay_target if phase_index == 0 else delay_target_split
         phase_target_tasks = set()
 
         def release_phase_target_task(task):
@@ -1425,8 +1435,8 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
                         or loop_no < loops
                     )
                     if (processed_target_count % target_delay_interval == 0 and has_more_targets
-                            and delay_target and not replacement_state.get("stopped")):
-                        await asyncio.sleep(delay_target / 1000.0)
+                            and phase_target_delay and not replacement_state.get("stopped")):
+                        await asyncio.sleep(phase_target_delay / 1000.0)
 
         if phase_target_tasks:
             await asyncio.gather(*tuple(phase_target_tasks), return_exceptions=True)
