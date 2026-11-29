@@ -1123,6 +1123,19 @@ async def kick_loop(request):
     body, status = _launch_kick_job(request.get("session_id"), data)
     return json_response(body, status=status)
 
+@require_auth
+async def kick_status(request):
+    """Return authoritative active KICK ALL state for the current account."""
+    session_id = request.get("session_id")
+    active_jobs = []
+    for (owner_id, room_key), handles in list(ACTIVE_KICK_TASK_HANDLES.items()):
+        if owner_id != session_id:
+            continue
+        for job_id, task in list(handles.items()):
+            if task is not None and not task.done():
+                active_jobs.append({"jobId": job_id, "room": room_key})
+    return json_response({"ok": True, "running": bool(active_jobs), "jobs": active_jobs})
+
 async def _run_kick_job(job_id, session_id, room, targets, socket_entries, loops, kick_limit_per_ws, delay_socket, socket_apply_every, target_apply_every, delay_target, delay_socket_split=None, delay_target_split=None, split=False, split_timer_ms=3000):
     # Keep worker failures observable by the frontend instead of leaving a
     # permanent RUNNING state. Cancellation is intentionally silent because
@@ -2265,6 +2278,7 @@ app.router.add_delete("/api/admin/users/{username}", admin_delete_user)
 app.router.add_get("/health", health)
 app.router.add_get("/ws", proxy)
 app.router.add_post("/api/kick-loop", kick_loop)
+app.router.add_get("/api/kick-status", kick_status)
 app.router.add_post("/api/target-generate", generate_targets)
 app.router.add_post("/api/kick-auto-config", configure_auto_kick)
 app.router.add_post("/api/kick-auto-reset", reset_auto_kick_countdown)
