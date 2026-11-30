@@ -424,7 +424,7 @@ async def mark_confirmed_kick(payload, session_id, source_username=None):
                 newly_marked = True
                 callback = state.get("on_kicked")
                 if callback is not None:
-                    task = asyncio.create_task(callback(target))
+                    task = asyncio.create_task(callback(target, source_username))
                     tasks = state.setdefault("replacement_tasks", set())
                     tasks.add(task)
                     task.add_done_callback(tasks.discard)
@@ -438,7 +438,14 @@ KICK_MAX_PER_WINDOW = 200
 KICK_WINDOW_SECONDS = 0.5
 KICK_LIMIT_LABEL = f"{KICK_MAX_PER_WINDOW}/socket/500ms"
 # Prevent a stalled upstream WebSocket send from blocking KICKALL indefinitely.
-KICK_SEND_TIMEOUT = float(os.environ.get("KICK_SEND_TIMEOUT", "0.05"))
+try:
+    KICK_SEND_TIMEOUT = float(os.environ.get("KICK_SEND_TIMEOUT", "5.0"))
+except (TypeError, ValueError):
+    KICK_SEND_TIMEOUT = 5.0
+# A very small timeout (the old default was 50ms) can reject healthy mobile/VPS
+# connections. Keep the setting configurable but bounded to avoid hung writers.
+if not 0.1 <= KICK_SEND_TIMEOUT <= 30.0:
+    KICK_SEND_TIMEOUT = 5.0
 BROWSER_EVENT_TIMEOUT = float(os.environ.get("BROWSER_EVENT_TIMEOUT", "0.05"))
 
 DOWNLOAD_DIRS = [
@@ -676,24 +683,28 @@ async def send_kick(ws, room, target, max_per_window=None, serialized_payload=No
     # The caller may provide a job-scoped serialized payload shared by all
     # WebSockets receiving this exact room/target command. A shared send lock
     # also serializes Kick writes with ordinary browser-to-upstream relay writes.
-    try:
+    async def _send_with_shared_lock():
         send_lock = UPSTREAM_SEND_LOCKS.setdefault(wsid, asyncio.Lock())
-        async with asyncio.timeout(KICK_SEND_TIMEOUT):
-            async with send_lock:
-                if ws.closed:
-                    return False
-                if serialized_payload is None:
-                    payload = {
-                        "type": "room.kick",
-                        "room": room,
-                        "target_username": target,
-                    }
-                    await ws.send_json(payload, dumps=json_dumps)
-                else:
-                    await ws.send_str(serialized_payload)
-            return True
+        async with send_lock:
+            if ws.closed:
+                return False
+            if serialized_payload is None:
+                payload = {
+                    "type": "room.kick",
+                    "room": room,
+                    "target_username": target,
+                }
+                await ws.send_json(payload, dumps=json_dumps)
+            else:
+                await ws.send_str(serialized_payload)
+        return True
+
+    try:
+        # asyncio.wait_for is compatible with Python 3.10 (the common Ubuntu
+        # 22.04 runtime); the previous asyncio.timeout API requires Python 3.11.
+        return await asyncio.wait_for(_send_with_shared_lock(), timeout=KICK_SEND_TIMEOUT)
     except (asyncio.TimeoutError, ConnectionError, OSError):
-        print(f"[KICK SEND TIMEOUT/ERROR] ws={wsid}", flush=True)
+        print(f"[KICK SEND TIMEOUT/ERROR] ws={wsid} timeout={KICK_SEND_TIMEOUT:g}s", flush=True)
         return False
 
 # Shared per-WebSocket dispatcher. All KickAll jobs feed this one unbounded
@@ -721,10 +732,22 @@ async def _shared_kick_writer(ws, queue):
                 room, target, limit, payload, result_future, job_id, job_state = item
                 if result_future.cancelled():
                     continue
-                if job_state.get("stopped"):
-                    if not result_future.done():
-                        result_future.set_result(False)
-                    continue
+                inflight_lock = job_state.get("inflight_lock")
+                if inflight_lock is None:
+                    inflight_lock = asyncio.Lock()
+                    job_state["inflight_lock"] = inflight_lock
+                inflight_zero = job_state.get("inflight_zero")
+                if inflight_zero is None:
+                    inflight_zero = asyncio.Event()
+                    inflight_zero.set()
+                    job_state["inflight_zero"] = inflight_zero
+                async with inflight_lock:
+                    if job_state.get("stopped"):
+                        if not result_future.done():
+                            result_future.set_result(False)
+                        continue
+                    job_state["inflight_count"] = int(job_state.get("inflight_count", 0)) + 1
+                    inflight_zero.clear()
                 try:
                     result = await send_kick(
                         ws, room, target, limit, serialized_payload=payload
@@ -736,6 +759,11 @@ async def _shared_kick_writer(ws, queue):
                 except Exception as exc:
                     print(f"[SHARED KICK WRITER ERROR] job={job_id} ws={wsid} target={target!r}: {exc!r}", flush=True)
                     result = False
+                finally:
+                    async with inflight_lock:
+                        job_state["inflight_count"] = max(0, int(job_state.get("inflight_count", 1)) - 1)
+                        if job_state["inflight_count"] == 0:
+                            inflight_zero.set()
                 if not result_future.done():
                     result_future.set_result(result is True)
             finally:
@@ -1099,6 +1127,7 @@ async def stop_kick_loop(request):
     room_key = _norm_room_key(room) if room else None
     stopped = 0
     tasks_to_wait = []
+    states_to_drain = []
 
     # Iterate over a snapshot because callbacks may remove dictionary entries.
     for job_key in list(ACTIVE_KICK_TASK_HANDLES.keys()):
@@ -1111,6 +1140,7 @@ async def stop_kick_loop(request):
         # once STOP has been requested.
         states = ACTIVE_KICK_JOBS.get(job_key, [])
         for state in list(states):
+            states_to_drain.append(state)
             state["stopped"] = True
             for replacement_task in list(state.get("replacement_tasks", set())):
                 if replacement_task and not replacement_task.done():
@@ -1128,6 +1158,19 @@ async def stop_kick_loop(request):
 
     if tasks_to_wait:
         await asyncio.gather(*tasks_to_wait, return_exceptions=True)
+
+    # A shared writer must not be cancelled by one job because other jobs may
+    # use it. Wait for this job's already-started sends to settle instead.
+    inflight_waiters = []
+    for state in states_to_drain:
+        event = state.get("inflight_zero")
+        if event is not None:
+            inflight_waiters.append(event.wait())
+    if inflight_waiters:
+        try:
+            await asyncio.wait_for(asyncio.gather(*inflight_waiters), timeout=KICK_SEND_TIMEOUT + 1.0)
+        except asyncio.TimeoutError:
+            print(f"[KICK STOP] timed out waiting for in-flight sends session={session_id[:8]}", flush=True)
 
     # Task done callbacks normally clean these entries; remove any stale
     # handles defensively after cancellation has settled.
@@ -1286,14 +1329,24 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
         "kicked": set(),
         "kicked_by_socket": {},
         "claimed": set(),
+        "base_enqueued_by_socket": {},
+        "replacement_enqueued_by_socket": {},
         "events": {t.casefold(): asyncio.Event() for t in targets},
         "replacement_tasks": set(),
         "replacement_dispatched": 0,
         "stopped": False,
         "split_reset_event": asyncio.Event(),
         "split_waiting": False,
+        "phase_groups": [],
+        "phase_by_socket": {},
+        "started_phases": set(),
+        "replacement_sent_phases": {},
+        "inflight_lock": asyncio.Lock(),
+        "inflight_zero": asyncio.Event(),
+        "inflight_count": 0,
         "lock": asyncio.Lock(),
     }
+    replacement_state["inflight_zero"].set()
 
     def target_is_kicked(target):
         key = str(target or "").strip().casefold()
@@ -1312,17 +1365,32 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
         loop = asyncio.get_running_loop()
         result_future = loop.create_future()
         try:
-            # Serialize status-check + enqueue across every producer/job using
-            # this WS. The shared queue then preserves the accepted FIFO order.
-            async with enqueue_lock:
-                socket_kicked = replacement_state.get("kicked_by_socket", {}).get(
-                    str(ws_name).strip().casefold(), set()
-                )
-                if replacement_state.get("stopped") or target_key in socket_kicked:
-                    return False
-                await queue.put((room, target, kick_limit_per_ws,
-                                 serialized_payload, result_future, job_id,
-                                 replacement_state))
+            # Serialize reservation + enqueue. A base target and its replacement
+            # cannot both be accepted by the same WS, even if their controllers
+            # wake up at nearly the same time.
+            ws_key = str(ws_name).strip().casefold()
+            async with replacement_state["lock"]:
+                async with enqueue_lock:
+                    socket_kicked = replacement_state.get("kicked_by_socket", {}).get(
+                        ws_key, set()
+                    )
+                    if replacement_state.get("stopped") or target_key in socket_kicked:
+                        return False
+                    base_set = replacement_state["base_enqueued_by_socket"].setdefault(ws_key, set())
+                    replacement_set = replacement_state["replacement_enqueued_by_socket"].setdefault(ws_key, set())
+                    if is_replacement:
+                        if target_key in base_set or target_key in replacement_set:
+                            return False
+                        replacement_set.add(target_key)
+                    else:
+                        # Once reserved as a replacement, the normal controller
+                        # must not enqueue the same target a second time.
+                        if target_key in replacement_state["claimed"]:
+                            return False
+                        base_set.add(target_key)
+                    await queue.put((room, target, kick_limit_per_ws,
+                                     serialized_payload, result_future, job_id,
+                                     replacement_state))
             return await result_future
         except asyncio.CancelledError:
             if not result_future.done():
@@ -1353,17 +1421,14 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
             for result in shard_result if result is True
         )
 
-    current_phase_group = None
-    current_phase_index = 0
-
     async def fanout_target(target, is_replacement=False, group_override=None,
-                            phase_index_override=None):
-        """Fan out to the requested WS group; phase 1 skips already-kicked targets."""
-        phase_index = current_phase_index if phase_index_override is None else phase_index_override
-        selected_group = group_override if group_override is not None else current_phase_group
-        if replacement_state.get("stopped") or (phase_index == 0 and target_is_kicked(target)):
+                            phase_index_override=0):
+        """Fan out only to the requested, already-started Split Socket phase."""
+        phase_index = int(phase_index_override or 0)
+        selected_group = group_override or []
+        if replacement_state.get("stopped") or target_is_kicked(target):
             return 0
-        active = [(name, ws) for name, ws in (selected_group or socket_entries)
+        active = [(name, ws) for name, ws in selected_group
                   if not ws.closed and id(ws) in socket_queues]
         if not active:
             return 0
@@ -1373,8 +1438,25 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
                                           is_replacement=is_replacement,
                                           delay_socket_override=phase_delay_socket)
 
-    async def dispatch_replacement(kicked_target):
-        """Directly fan out a replacement target to all active sockets."""
+    async def _dispatch_replacement_to_phase(replacement, phase_index):
+        """Send a claimed replacement once to one phase that has actually started."""
+        async with replacement_state["lock"]:
+            sent_phases = replacement_state["replacement_sent_phases"].setdefault(
+                replacement.casefold(), set()
+            )
+            if (replacement_state.get("stopped")
+                    or phase_index not in replacement_state["started_phases"]
+                    or phase_index in sent_phases):
+                return 0
+            sent_phases.add(phase_index)
+        group = replacement_state["phase_groups"][phase_index]
+        return await fanout_target(
+            replacement, is_replacement=True, group_override=group,
+            phase_index_override=phase_index,
+        )
+
+    async def dispatch_replacement(kicked_target, source_username=None):
+        """Claim one unused replacement and fan it out to active Split phases."""
         if replacement_state.get("stopped"):
             return
         async with replacement_state["lock"]:
@@ -1384,13 +1466,27 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
                 if t.casefold() not in replacement_state["kicked"]
                 and t.casefold() != kicked_key
                 and t.casefold() not in replacement_state["claimed"]
+                and any(
+                    not ws.closed
+                    and t.casefold() not in replacement_state["base_enqueued_by_socket"].get(
+                        str(name).strip().casefold(), set()
+                    )
+                    for group in replacement_state["phase_groups"]
+                    for name, ws in group
+                )
             ]
             if not candidates:
                 return
             replacement = candidates[0]
             replacement_state["claimed"].add(replacement.casefold())
             replacement_state["replacement_dispatched"] += 1
-        await fanout_target(replacement, is_replacement=True)
+            active_phases = sorted(replacement_state["started_phases"])
+        # A replacement is sent to every phase already released by Split.
+        # If Group 2's timer has not expired yet, Group 2 receives it when it starts.
+        for phase_index in active_phases:
+            if replacement_state.get("stopped"):
+                return
+            await _dispatch_replacement_to_phase(replacement, phase_index)
 
     replacement_state["on_kicked"] = dispatch_replacement
     ACTIVE_KICK_JOBS.setdefault((session_id, room_key), []).append(replacement_state)
@@ -1413,6 +1509,12 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
         phase_groups = [all_active[:5], all_active[5:]]
     else:
         phase_groups = [all_active]
+    replacement_state["phase_groups"] = phase_groups
+    replacement_state["phase_by_socket"] = {
+        str(name).strip().casefold(): phase_index
+        for phase_index, group in enumerate(phase_groups)
+        for name, _ws in group
+    }
 
     async def wait_split_timer():
         if split_timer_ms <= 0 or replacement_state.get("stopped"):
@@ -1509,6 +1611,19 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
 
     async def run_socket_group(phase_index, phase_group):
         """Start independent controllers for each WS in this split group."""
+        replacement_state["started_phases"].add(phase_index)
+        if phase_index > 0:
+            # Carry forward replacement work that arrived while this Split
+            # phase was still waiting behind its timer.
+            for replacement_key in list(replacement_state["claimed"]):
+                if replacement_state.get("stopped"):
+                    break
+                replacement = next(
+                    (t for t in replacement_state["targets"]
+                     if t.casefold() == replacement_key), None
+                )
+                if replacement is not None:
+                    await _dispatch_replacement_to_phase(replacement, phase_index)
         controllers = [
             asyncio.create_task(
                 run_socket_loop(name, ws, phase_index),
@@ -1549,6 +1664,9 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
                 await asyncio.gather(*pending, return_exceptions=True)
 
     finally:
+        # Prevent late upstream events from scheduling replacements while the
+        # job is finishing; shared writers remain alive for other jobs.
+        replacement_state["stopped"] = True
         # Shared per-WS writers outlive individual KickAll jobs and are closed
         # only when their upstream WebSocket is unregistered.
         await publish_browser_event(session_id, {
@@ -1560,7 +1678,6 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
             "perSocketLoops": dict(socket_loop_counts),
             "mode": "independent-per-websocket-loop-shared-queue-single-writer",
         })
-        replacement_state["stopped"] = True
         job_key = (session_id, room_key)
         active_jobs = ACTIVE_KICK_JOBS.get(job_key, [])
         if replacement_state in active_jobs:

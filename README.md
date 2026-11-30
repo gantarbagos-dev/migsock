@@ -35,3 +35,15 @@ Pemeriksaan instalasi:
 ## Catatan database
 
 `auth.db` menyimpan data akun dan pengaturan autentikasi. Buat salinan cadangan sebelum mengganti arsip atau memperbarui aplikasi. Jangan membagikan database ini kepada pihak lain.
+
+## Pengaturan timeout KICK ALL
+
+- `KICK_SEND_TIMEOUT` — batas waktu untuk memperoleh lock pengiriman dan menyelesaikan penulisan pesan ke upstream WebSocket. Default versi ini `5.0` detik; nilai yang diterima `0.1`–`30` detik.
+- Timeout ini **bukan** waktu tunggu konfirmasi target benar-benar keluar dari room. Konfirmasi tetap bergantung pada event upstream (`room.participant.kicked` / event sejenis), dan controller saat ini tidak menunggu event tersebut per target.
+- Batas rate tetap `200` percobaan per WebSocket dalam jendela `500` ms, kecuali nilai per job lebih rendah.
+
+Contoh override saat menjalankan:
+
+```bash
+KICK_SEND_TIMEOUT=8 ./start.sh
+```
