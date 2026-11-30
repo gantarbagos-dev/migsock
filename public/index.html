@@ -715,7 +715,7 @@ th{background:#1b2430!important;color:#aab8c7!important;text-transform:uppercase
 td,th{border-bottom-color:#26313d!important}
 .status-balloon.online{background:#c6ff45!important;box-shadow:0 0 0 3px rgba(198,255,69,.12),0 0 12px rgba(198,255,69,.38)!important}
 .status-balloon.connecting{background:#ffc857!important}
-.status-balloon.error{background:#ff5574!important}
+.status-balloon.error{background:#ff5574!important}.status-balloon.warning{background:#ffc857!important;box-shadow:0 0 0 3px rgba(255,200,87,.14)!important}
 .section-icon{filter:drop-shadow(0 0 8px rgba(198,255,69,.28))}
 .ui-switcher-head strong{font-family:Orbitron,sans-serif!important;letter-spacing:1px!important}
 select{accent-color:var(--x-lime)!important}
@@ -1030,7 +1030,7 @@ tabFlat.onclick=()=>switchTab("flat");
 const N=10;
 const clients=Array.from({length:N},()=>({ws:null,loggedIn:false,inRoom:false,pingTimer:null,intentionalClose:false,balance:null,generation:0}));
 const rows=document.getElementById("rows"),roomEl=document.getElementById("room"),userList=document.getElementById("userList"),targetList=document.getElementById("targetList"),userCount=document.getElementById("userCount"),targetCount=document.getElementById("targetCount"),saveLoadEl=document.getElementById("saveLoad");
-let confirmedKickedTargets=new Set();let kickRunning=false;let troopResetGeneration=0;let roomBatchGeneration=0;
+let confirmedKickedTargets=new Set();let kickRunning=false;let troopResetGeneration=0;let roomBatchGeneration=0;let kickStatusPollTimer=null;let kickStatusPollBusy=false;
 const SAVE_PREFIX="migsock_config_";
 let participantUsers=[];
 let participantBySocket=Array.from({length:N},()=>[]);
@@ -1252,12 +1252,20 @@ function dispatchSocketEvent(m,i){
   }
   if(m.type==="kick.job.finished"){
     kickRunning=false;
+    stopKickStatusPolling();
     setKickButtonState(false);
     resetSplitCountdownDisplay();
     return;
   }
   if(isConfirmedKickEvent(m)){removeConfirmedKickedTarget(kickEventData(m).target);return}
-  if(m.type==="proxy.error"){status(i,"PROXY ERROR","error");log(i,"PROXY ERROR: "+(m.data?.message||"unknown"));return}
+  if(m.type==="proxy.error"){
+    const c=clients[i], detail=m.data?.message||"unknown";
+    log(i,"PROXY ERROR: "+detail);
+    // A proxy error is diagnostic; only the actual close event marks the WS offline.
+    if(c.ws?.readyState===WebSocket.OPEN && c.loggedIn)status(i,"PROXY WARNING","warning");
+    else status(i,"PROXY ERROR","error");
+    return;
+  }
   if(isKickEvent(m)){startCountdownFromKick(m)}
   if(handleParticipants(m,i))return;
   if(m.type==="auth.required"){log(i,"RECV auth.required");send(i,{type:"developer.login",username:cred(i).username,password:cred(i).password},true)}
@@ -1265,7 +1273,16 @@ function dispatchSocketEvent(m,i){
   else if(m.type==="room.join.result"){const ok=m.ok===true||m.data?.ok===true||m.data?.joined===true||m.success===true;if(ok){clients[i].inRoom=true;log(i,"ENTER ROOM OK");const r=roomEl.value.trim();if(r)send(i,{type:"room.participants",room:r},true)}else log(i,"ENTER ROOM RESULT "+JSON.stringify(m))}
   else if(m.type==="room.leave.result"){const ok=m.ok===true||m.data?.ok===true||m.data?.left===true||m.success===true;if(ok){clients[i].inRoom=false;log(i,"LEAVE ROOM OK")}else log(i,"LEAVE ROOM RESULT "+JSON.stringify(m))}
   else if(m.type==="session.replaced"){clients[i].loggedIn=false;clients[i].inRoom=false;stopPing(i);status(i,"REPLACED","error")}
-  else if(m.type==="error"){clients[i].loggedIn=false;clients[i].inRoom=false;stopPing(i);status(i,"ERROR","error");log(i,"API ERROR "+JSON.stringify(m))}
+  else if(m.type==="error"){
+    log(i,"API ERROR "+JSON.stringify(m));
+    const c=clients[i];
+    // Ordinary API/application errors do not invalidate an established WS session.
+    if(c.loggedIn && c.ws?.readyState===WebSocket.OPEN){
+      status(i,"API WARNING","warning");
+    }else{
+      c.loggedIn=false;c.inRoom=false;stopPing(i);status(i,"ERROR","error");
+    }
+  }
 }
 
 let autoTargetLocked=false;
@@ -1727,6 +1744,7 @@ async function logoutAll(){
     resetSuicideFeature("LOGOUT ALL");
     stopCountdown(true);
     kickRunning=false;
+    stopKickStatusPolling();
     setKickButtonState(false);
     clearTroopClientState();
     roomBatchGeneration++;
@@ -1923,9 +1941,11 @@ async function kickAll(){
       return;
     }
     log(0,`KICKALL diterima backend: job=${d.jobId||'-'} | ${d.targets??targets.length} target | WS ${d.websockets??0}`);
+    startKickStatusPolling();
   }catch(e){
     if(resetGeneration!==troopResetGeneration)return;
     kickRunning=false;
+    stopKickStatusPolling();
     setKickButtonState(false);
     log(0,'KICKALL ERROR: '+e.message);
   }
@@ -1938,9 +1958,38 @@ async function stopKickAll(){
     const d=await r.json().catch(()=>({}));
     if(!r.ok||d.ok===false)throw new Error(d.error||`HTTP ${r.status}`);
     kickRunning=false;
+    stopKickStatusPolling();
     setKickButtonState(false);
     log(0,`KICKALL dihentikan: ${d.stopped??0} job`);
   }catch(e){log(0,'STOP KICK ERROR: '+e.message)}
+}
+function stopKickStatusPolling(){
+  if(kickStatusPollTimer!==null){clearInterval(kickStatusPollTimer);kickStatusPollTimer=null;}
+  kickStatusPollBusy=false;
+}
+function startKickStatusPolling(){
+  if(kickStatusPollTimer!==null)return;
+  const poll=async()=>{
+    if(kickStatusPollBusy)return;
+    kickStatusPollBusy=true;
+    try{
+      const r=await fetch('/api/kick-status',{method:'GET',cache:'no-store'});
+      if(!r.ok)return;
+      const d=await r.json();
+      if(d.ok!==true)return;
+      if(d.running){
+        if(!kickRunning){kickRunning=true;setKickButtonState(true);}
+      }else if(kickRunning){
+        kickRunning=false;
+        stopKickStatusPolling();
+        setKickButtonState(false);
+        log(0,'KICKALL selesai: backend mengonfirmasi tidak ada job aktif.');
+      }
+    }catch(_){/* Retry on next poll without changing the current button state. */}
+    finally{kickStatusPollBusy=false;}
+  };
+  void poll();
+  kickStatusPollTimer=setInterval(poll,1500);
 }
 function setKickButtonState(running){
   const b=document.getElementById("kickAll");
@@ -1980,7 +2029,7 @@ function waitForTroopTransfer(i,timeoutMs=12000){
 }
 
 function setBankBalance(value){bankClient.balance=value;bankBalanceEl.textContent=formatNominal(value)}
-function bankStatus(text,ok=false){flatStatusEl.textContent=text;flatStatusEl.style.color=ok?"#22c55e":"#94a3b8"}
+function bankStatus(text,ok=false,warning=false){flatStatusEl.textContent=text;flatStatusEl.style.color=ok?"#22c55e":(warning?"#f59e0b":"#94a3b8")}
 function startBankPing(){stopBankPing()}
 function stopBankPing(){if(bankClient.pingTimer){clearInterval(bankClient.pingTimer);bankClient.pingTimer=null}}
 function bankSend(payload){if(!bankClient.ws||bankClient.ws.readyState!==WebSocket.OPEN){bankStatus("Bank socket belum terhubung.");return false}bankClient.ws.send(JSON.stringify(payload));return true}
@@ -2104,7 +2153,21 @@ function handleBankMessage(m){
   if(type==='wallet.balance.result'){const b=extractBalance(m);if(b!==null)setBankBalance(b);if(flatRefreshState){flatRefreshState.bankDone=true;maybeFinishFlatRefresh()}return}
   if(type==='wallet.transfer.result'){handleFlatTransferResult(m);return}
   if(type==='session.replaced'){bankClient.loggedIn=false;stopBankPing();bankStatus('BANK SESSION REPLACED');return}
-  if(type==='error'){if(flatRun.pending.length)handleFlatTransferError(m);else{bankClient.loggedIn=false;stopBankPing();bankStatus(normalizeFlatTransferStatus(String(m?.data?.message||m?.data?.error||'unknown error')));}return}
+  if(type==='error'){
+    if(flatRun.pending.length){handleFlatTransferError(m);}
+    else {
+      const detail=String(m?.data?.message||m?.data?.error||m?.message||'unknown error');
+      if(bankClient.loggedIn && bankClient.ws?.readyState===WebSocket.OPEN){bankStatus('BANK API WARNING: '+detail,false,true);}
+      else {bankClient.loggedIn=false;stopBankPing();bankStatus(normalizeFlatTransferStatus(detail));}
+    }
+    return;
+  }
+  if(type==='proxy.error'){
+    const detail=String(m?.data?.message||'unknown error');
+    if(bankClient.loggedIn && bankClient.ws?.readyState===WebSocket.OPEN)bankStatus('BANK PROXY WARNING: '+detail,false,true);
+    else bankStatus('BANK PROXY ERROR: '+detail);
+    return;
+  }
 }
 function loginBank(){
   const username=document.getElementById('usernamebank').value.trim(),password=document.getElementById('passwordbank').value;
