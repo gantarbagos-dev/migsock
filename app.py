@@ -644,14 +644,15 @@ def all_active_ws_usernames(exclude_session=None):
 
 async def send_kick(ws, room, target, max_per_window=None, serialized_payload=None,
                     job_state=None):
-    """Send one room.kick using the previous conservative per-WS sliding limiter.
+    """Send one room.kick under one strict, global rolling limit per WS.
 
-    A slot is reserved under the per-WS rate lock before waiting for the shared
-    upstream send lock. Failed or ambiguous writes still consume a slot. This
-    matches the limiter behavior in the previously supplied archive and avoids
-    concurrent Kick tasks exceeding the configured rolling-window limit.
+    Every KickAll job sharing this upstream WS uses the same timestamp deque
+    and the strictest limit observed for the lifetime of this WS. The number
+    reserved in any rolling 500ms window is always strictly less than the
+    textbox value (N means at most N-1 sends). Failed/ambiguous writes consume
+    their reservation so retries cannot bypass the cap.
     """
-    limit = KICK_MAX_PER_WINDOW if max_per_window is None else min(
+    requested_limit = KICK_MAX_PER_WINDOW if max_per_window is None else min(
         KICK_MAX_PER_WINDOW, max(1, int(max_per_window))
     )
     wsid = id(ws)
@@ -660,7 +661,6 @@ async def send_kick(ws, room, target, max_per_window=None, serialized_payload=No
     timestamps = state.get("timestamps")
     if timestamps is None:
         timestamps = deque()
-        state.clear()
         state["timestamps"] = timestamps
 
     loop = asyncio.get_running_loop()
@@ -670,12 +670,21 @@ async def send_kick(ws, room, target, max_per_window=None, serialized_payload=No
         async with rate_lock:
             if ws.closed or (job_state is not None and job_state.get("stopped")):
                 return False
+            # Shared by all jobs on this WS; never let a concurrent job raise
+            # the cap above a stricter textbox value already applied.
+            global_limit = min(int(state.get("global_limit", requested_limit)), requested_limit)
+            state["global_limit"] = global_limit
+            strict_cap = global_limit - 1
+            # A textbox value of 1 intentionally permits zero sends because
+            # the requirement is strictly below the configured value.
+            if strict_cap <= 0:
+                return False
             now = loop.time()
             cutoff = now - KICK_WINDOW_SECONDS
             # A timestamp exactly 500ms old is outside the rolling window.
             while timestamps and timestamps[0] <= cutoff:
                 timestamps.popleft()
-            if len(timestamps) < limit:
+            if len(timestamps) < strict_cap:
                 # Reserve under the shared lock; failed sends remain counted.
                 timestamps.append(now)
                 break
@@ -1120,7 +1129,7 @@ async def configure_auto_kick(request):
         # launch as soon as API countdown remaining_ms <= trigger_ms.
         trigger_ms = max(0, min(countdown_ms, int(data.get("timerKickall", 1500))))
         loops = max(1, min(200, int(data.get("loop", 1))))
-        limit = min(KICK_MAX_PER_WINDOW, max(1, int(data.get("kickLimitPerWs") or 150)))
+        limit = min(KICK_MAX_PER_WINDOW, max(1, int(data.get("kickLimitPerWs") or 50)))
         delay_socket = max(0, min(60000, int(data.get("delaySocket", 10) or 0)))
         socket_apply_every = min(10, max(1, int(data.get("socketApplyEvery") or 1)))
         target_apply_every = min(10, max(1, int(data.get("targetApplyEvery") or 1)))
@@ -1270,7 +1279,7 @@ def _launch_kick_job(session_id, data):
     targets = _normalize_target_usernames(data.get("targets", []))
     try:
         loops = max(1, min(200, int(data.get("loop", 1))))
-        kick_limit_per_ws = min(KICK_MAX_PER_WINDOW, max(1, int(data.get("kickLimitPerWs") or 150)))
+        kick_limit_per_ws = min(KICK_MAX_PER_WINDOW, max(1, int(data.get("kickLimitPerWs") or 50)))
         delay_socket = max(0, min(60000, int(data.get("delaySocket", 10) or 0)))
         socket_apply_every = min(10, max(1, int(data.get("socketApplyEvery", data.get("delaySocketApplyEvery")) or 1)))
         target_apply_every = min(10, max(1, int(data.get("targetApplyEvery", data.get("delayTargetApplyEvery")) or 1)))
