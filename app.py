@@ -65,6 +65,10 @@ WS_ROLE = {}
 KICK_RATE_LOCKS = {}
 KICK_RATE_STATE = {}
 UPSTREAM_SEND_LOCKS = {}
+# One shared unbounded KickAll queue/writer per upstream WebSocket, across jobs.
+WS_KICK_QUEUES = {}
+WS_KICK_WRITERS = {}
+WS_KICK_ENQUEUE_LOCKS = {}
 SESSION_BROWSERS = {}
 BROWSER_SESSION = {}
 BROWSER_CLIENTS = set()
@@ -534,6 +538,8 @@ def register_socket(session_id, username, ws, role="troop"):
     KICK_RATE_LOCKS.setdefault(id(ws), asyncio.Lock())
     KICK_RATE_STATE.setdefault(id(ws), {"timestamps": deque()})
     UPSTREAM_SEND_LOCKS.setdefault(id(ws), asyncio.Lock())
+    if WS_ROLE.get(id(ws)) == "troop":
+        _ensure_shared_kick_queue(ws)
 
 async def _close_upstream_resource(ws):
     resource = DETACHED_UPSTREAM.pop(id(ws), None) or {}
@@ -583,6 +589,24 @@ def unregister_socket(session_id, username, ws):
             ACTIVE_UPSTREAM.pop(key, None)
     WS_SESSION.pop(id(ws), None)
     WS_ROLE.pop(id(ws), None)
+    queue = WS_KICK_QUEUES.pop(id(ws), None)
+    writer = WS_KICK_WRITERS.pop(id(ws), None)
+    WS_KICK_ENQUEUE_LOCKS.pop(id(ws), None)
+    if writer is not None and not writer.done():
+        writer.cancel()
+    if queue is not None:
+        while True:
+            try:
+                item = queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            try:
+                if item is not None:
+                    result_future = item[4]
+                    if not result_future.done():
+                        result_future.set_result(False)
+            finally:
+                queue.task_done()
     KICK_RATE_LOCKS.pop(id(ws), None)
     KICK_RATE_STATE.pop(id(ws), None)
     UPSTREAM_SEND_LOCKS.pop(id(ws), None)
@@ -671,6 +695,67 @@ async def send_kick(ws, room, target, max_per_window=None, serialized_payload=No
     except (asyncio.TimeoutError, ConnectionError, OSError):
         print(f"[KICK SEND TIMEOUT/ERROR] ws={wsid}", flush=True)
         return False
+
+# Shared per-WebSocket dispatcher. All KickAll jobs feed this one unbounded
+# queue, so two jobs cannot create competing writers for the same upstream WS.
+def _ensure_shared_kick_queue(ws):
+    wsid = id(ws)
+    queue = WS_KICK_QUEUES.get(wsid)
+    if queue is None:
+        queue = asyncio.Queue()
+        WS_KICK_QUEUES[wsid] = queue
+        WS_KICK_ENQUEUE_LOCKS[wsid] = asyncio.Lock()
+        WS_KICK_WRITERS[wsid] = asyncio.create_task(
+            _shared_kick_writer(ws, queue), name=f"shared-kick-writer-{wsid}"
+        )
+    return queue
+
+async def _shared_kick_writer(ws, queue):
+    wsid = id(ws)
+    try:
+        while not ws.closed:
+            item = await queue.get()
+            try:
+                if item is None:
+                    return
+                room, target, limit, payload, result_future, job_id, job_state = item
+                if result_future.cancelled():
+                    continue
+                if job_state.get("stopped"):
+                    if not result_future.done():
+                        result_future.set_result(False)
+                    continue
+                try:
+                    result = await send_kick(
+                        ws, room, target, limit, serialized_payload=payload
+                    )
+                except asyncio.CancelledError:
+                    if not result_future.done():
+                        result_future.set_result(False)
+                    raise
+                except Exception as exc:
+                    print(f"[SHARED KICK WRITER ERROR] job={job_id} ws={wsid} target={target!r}: {exc!r}", flush=True)
+                    result = False
+                if not result_future.done():
+                    result_future.set_result(result is True)
+            finally:
+                queue.task_done()
+    except asyncio.CancelledError:
+        raise
+    finally:
+        # Resolve all queued callers if this socket's dispatcher exits.
+        while True:
+            try:
+                item = queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            try:
+                if item is not None:
+                    result_future = item[4]
+                    if not result_future.done():
+                        result_future.set_result(False)
+            finally:
+                queue.task_done()
 
 async def publish_browser_event(session_id, payload):
     """Queue browser UI updates without blocking the Kick engine.
@@ -1119,7 +1204,7 @@ def _launch_kick_job(session_id, data):
             if not ACTIVE_KICK_JOBS[job_key]:
                 ACTIVE_KICK_JOBS.pop(job_key, None)
     task.add_done_callback(_job_done)
-    return {"ok":True,"accepted":True,"jobId":job_id,"websockets":len(socket_entries),"targets":len(targets),"loop":loops,"kickLimitPerWs":kick_limit_per_ws,"delaySocket":delay_socket,"socketApplyEvery":socket_apply_every,"targetApplyEvery":target_apply_every,"delayTarget":delay_target,"delaySocketSplit":delay_socket_split,"delayTargetSplit":delay_target_split,"targetOrder":target_order,"split":split,"splitTimerMs":split_timer_ms,"dispatch":"independent-per-websocket-controller","transport":"per-websocket-queue-writer"}, 202
+    return {"ok":True,"accepted":True,"jobId":job_id,"websockets":len(socket_entries),"targets":len(targets),"loop":loops,"kickLimitPerWs":kick_limit_per_ws,"delaySocket":delay_socket,"socketApplyEvery":socket_apply_every,"targetApplyEvery":target_apply_every,"delayTarget":delay_target,"delaySocketSplit":delay_socket_split,"delayTargetSplit":delay_target_split,"targetOrder":target_order,"split":split,"splitTimerMs":split_timer_ms,"dispatch":"independent-per-websocket-controller","transport":"shared-per-websocket-queue-writer"}, 202
 
 @require_auth
 async def kick_loop(request):
@@ -1163,8 +1248,8 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
 
     Group 1 starts first. The split timer runs from its start, and Group 2
     begins when that timer expires, even if Group 1 is still processing.
-    Existing per-WS writers, rate limits, and confirmation handling remain
-    responsible for transport and result tracking.
+    A shared queue/writer per upstream WS handles transport across jobs;
+    rate limits and upstream event confirmation remain in place.
     """
     delay_socket_split = delay_socket if delay_socket_split is None else max(0, int(delay_socket_split))
     delay_target_split = delay_target if delay_target_split is None else max(0, int(delay_target_split))
@@ -1186,45 +1271,13 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
             kick_payload_cache[cache_key] = serialized
         return serialized
 
-    # Hybrid transport: bounded per-socket queues + one writer coroutine per
-    # upstream socket. Socket groups are dispatched in parallel shards; no ACK
-    # protocol is introduced. Existing upstream room events remain the only
-    # source of confirmed-kick state.
-    SOCKET_QUEUE_MAXSIZE = 32
+    # All KickAll jobs share one unbounded queue and one writer per upstream WS.
+    # This prevents competing job-scoped writers from racing on the same socket.
     socket_queues = {}
-    socket_writer_tasks = {}
-
-    async def socket_writer(ws_name, ws, queue):
-        while True:
-            item = await queue.get()
-            try:
-                if item is None:
-                    return
-                target, serialized_payload, result_future = item
-                if result_future.cancelled():
-                    continue
-                try:
-                    result = await send_kick(
-                        ws, room, target, kick_limit_per_ws,
-                        serialized_payload=serialized_payload,
-                    )
-                except Exception as exc:
-                    print(f"[KICK WRITER ERROR] job={job_id} ws={ws_name} target={target!r}: {exc!r}", flush=True)
-                    result = False
-                if not result_future.done():
-                    result_future.set_result(result is True)
-            finally:
-                queue.task_done()
-
     for ws_name, ws in socket_entries:
         if ws is None or ws.closed:
             continue
-        queue = asyncio.Queue(maxsize=SOCKET_QUEUE_MAXSIZE)
-        socket_queues[id(ws)] = queue
-        socket_writer_tasks[id(ws)] = asyncio.create_task(
-            socket_writer(ws_name, ws, queue),
-            name=f"kick-writer-{job_id}-{ws_name}",
-        )
+        socket_queues[id(ws)] = _ensure_shared_kick_queue(ws)
 
     replacement_state = {
         "jobId": job_id,
@@ -1252,26 +1305,24 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
         target_key = str(target or "").strip().casefold()
         if not target_key or ws is None or ws.closed:
             return False
-        # These state reads are safe without the shared asyncio.Lock: all job
-        # state is mutated on this event loop, and there is no await between
-        # the reads. The previous lock protected only this check (not queue.put),
-        # so it did not close the later enqueue race; dropping it removes one
-        # contended lock acquisition per target/socket without changing order,
-        # queue backpressure, rate limiting, or confirmation handling.
-        socket_kicked = replacement_state.get("kicked_by_socket", {}).get(
-            str(ws_name).strip().casefold(), set()
-        )
-        if replacement_state.get("stopped") or target_key in socket_kicked:
-            return False
         queue = socket_queues.get(id(ws))
-        if queue is None:
+        enqueue_lock = WS_KICK_ENQUEUE_LOCKS.get(id(ws))
+        if queue is None or enqueue_lock is None:
             return False
         loop = asyncio.get_running_loop()
         result_future = loop.create_future()
         try:
-            # Awaiting put applies bounded backpressure instead of growing an
-            # unbounded task backlog when an upstream socket is slow.
-            await queue.put((target, serialized_payload, result_future))
+            # Serialize status-check + enqueue across every producer/job using
+            # this WS. The shared queue then preserves the accepted FIFO order.
+            async with enqueue_lock:
+                socket_kicked = replacement_state.get("kicked_by_socket", {}).get(
+                    str(ws_name).strip().casefold(), set()
+                )
+                if replacement_state.get("stopped") or target_key in socket_kicked:
+                    return False
+                await queue.put((room, target, kick_limit_per_ws,
+                                 serialized_payload, result_future, job_id,
+                                 replacement_state))
             return await result_future
         except asyncio.CancelledError:
             if not result_future.done():
@@ -1451,9 +1502,9 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
                             and not replacement_state.get("stopped")):
                         await asyncio.sleep(phase_target_delay / 1000.0)
 
-        # Each controller waits only for its own writer queue. A slow WS cannot
-        # hold another WS controller at a shared group barrier.
-        await queue.join()
+        # Every submitted target has already awaited its own result future.
+        # The shared queue may also contain work from another job, so this job
+        # must not wait for unrelated queue.join() work.
         return loop_no
 
     async def run_socket_group(phase_index, phase_group):
@@ -1498,17 +1549,8 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
                 await asyncio.gather(*pending, return_exceptions=True)
 
     finally:
-        for queue in socket_queues.values():
-            try:
-                queue.put_nowait(None)
-            except asyncio.QueueFull:
-                pass
-        writer_tasks = list(socket_writer_tasks.values())
-        for task in writer_tasks:
-            if not task.done():
-                task.cancel()
-        if writer_tasks:
-            await asyncio.gather(*writer_tasks, return_exceptions=True)
+        # Shared per-WS writers outlive individual KickAll jobs and are closed
+        # only when their upstream WebSocket is unregistered.
         await publish_browser_event(session_id, {
             "type": "kick.job.finished",
             "jobId": job_id,
@@ -1516,7 +1558,7 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
             "stopped": bool(replacement_state.get("stopped")),
             "loopsCompleted": max(socket_loop_counts.values(), default=0),
             "perSocketLoops": dict(socket_loop_counts),
-            "mode": "independent-per-websocket-loop-single-writer-bounded-queue",
+            "mode": "independent-per-websocket-loop-shared-queue-single-writer",
         })
         replacement_state["stopped"] = True
         job_key = (session_id, room_key)
