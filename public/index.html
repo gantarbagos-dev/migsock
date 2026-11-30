@@ -1030,7 +1030,7 @@ tabFlat.onclick=()=>switchTab("flat");
 const N=10;
 const clients=Array.from({length:N},()=>({ws:null,loggedIn:false,inRoom:false,pingTimer:null,intentionalClose:false,balance:null,generation:0}));
 const rows=document.getElementById("rows"),roomEl=document.getElementById("room"),userList=document.getElementById("userList"),targetList=document.getElementById("targetList"),userCount=document.getElementById("userCount"),targetCount=document.getElementById("targetCount"),saveLoadEl=document.getElementById("saveLoad");
-let confirmedKickedTargets=new Set();let kickRunning=false;let troopResetGeneration=0;let roomBatchGeneration=0;let kickStatusPollTimer=null;let kickStatusPollBusy=false;
+let confirmedKickedTargets=new Set();let kickRunning=false;let troopResetGeneration=0;let roomBatchGeneration=0;
 const SAVE_PREFIX="migsock_config_";
 let participantUsers=[];
 let participantBySocket=Array.from({length:N},()=>[]);
@@ -1252,7 +1252,6 @@ function dispatchSocketEvent(m,i){
   }
   if(m.type==="kick.job.finished"){
     kickRunning=false;
-    stopKickStatusPolling();
     setKickButtonState(false);
     resetSplitCountdownDisplay();
     return;
@@ -1728,7 +1727,6 @@ async function logoutAll(){
     resetSuicideFeature("LOGOUT ALL");
     stopCountdown(true);
     kickRunning=false;
-    stopKickStatusPolling();
     setKickButtonState(false);
     clearTroopClientState();
     roomBatchGeneration++;
@@ -1925,11 +1923,9 @@ async function kickAll(){
       return;
     }
     log(0,`KICKALL diterima backend: job=${d.jobId||'-'} | ${d.targets??targets.length} target | WS ${d.websockets??0}`);
-    startKickStatusPolling();
   }catch(e){
     if(resetGeneration!==troopResetGeneration)return;
     kickRunning=false;
-    stopKickStatusPolling();
     setKickButtonState(false);
     log(0,'KICKALL ERROR: '+e.message);
   }
@@ -1942,38 +1938,9 @@ async function stopKickAll(){
     const d=await r.json().catch(()=>({}));
     if(!r.ok||d.ok===false)throw new Error(d.error||`HTTP ${r.status}`);
     kickRunning=false;
-    stopKickStatusPolling();
     setKickButtonState(false);
     log(0,`KICKALL dihentikan: ${d.stopped??0} job`);
   }catch(e){log(0,'STOP KICK ERROR: '+e.message)}
-}
-function stopKickStatusPolling(){
-  if(kickStatusPollTimer!==null){clearInterval(kickStatusPollTimer);kickStatusPollTimer=null;}
-  kickStatusPollBusy=false;
-}
-function startKickStatusPolling(){
-  if(kickStatusPollTimer!==null)return;
-  const poll=async()=>{
-    if(kickStatusPollBusy)return;
-    kickStatusPollBusy=true;
-    try{
-      const r=await fetch('/api/kick-status',{method:'GET',cache:'no-store'});
-      if(!r.ok)return;
-      const d=await r.json();
-      if(d.ok!==true)return;
-      if(d.running){
-        if(!kickRunning){kickRunning=true;setKickButtonState(true);}
-      }else if(kickRunning){
-        kickRunning=false;
-        stopKickStatusPolling();
-        setKickButtonState(false);
-        log(0,'KICKALL selesai: backend mengonfirmasi tidak ada job aktif.');
-      }
-    }catch(_){/* Retry on next poll without changing the current button state. */}
-    finally{kickStatusPollBusy=false;}
-  };
-  void poll();
-  kickStatusPollTimer=setInterval(poll,1500);
 }
 function setKickButtonState(running){
   const b=document.getElementById("kickAll");
