@@ -291,7 +291,14 @@ function dispatchSocketEvent(m,i){
     return;
   }
   if(isConfirmedKickEvent(m)){removeConfirmedKickedTarget(kickEventData(m).target);return}
-  if(m.type==="proxy.error"){status(i,"PROXY ERROR","error");log(i,"PROXY ERROR: "+(m.data?.message||"unknown"));return}
+  if(m.type==="proxy.error"){
+    const c=clients[i], detail=m.data?.message||"unknown";
+    log(i,"PROXY ERROR: "+detail);
+    // A proxy error is diagnostic; only the actual close event marks the WS offline.
+    if(c.ws?.readyState===WebSocket.OPEN && c.loggedIn)status(i,"PROXY WARNING","warning");
+    else status(i,"PROXY ERROR","error");
+    return;
+  }
   if(isKickEvent(m)){startCountdownFromKick(m)}
   if(handleParticipants(m,i))return;
   if(m.type==="auth.required"){log(i,"RECV auth.required");send(i,{type:"developer.login",username:cred(i).username,password:cred(i).password},true)}
@@ -299,7 +306,16 @@ function dispatchSocketEvent(m,i){
   else if(m.type==="room.join.result"){const ok=m.ok===true||m.data?.ok===true||m.data?.joined===true||m.success===true;if(ok){clients[i].inRoom=true;log(i,"ENTER ROOM OK");const r=roomEl.value.trim();if(r)send(i,{type:"room.participants",room:r},true)}else log(i,"ENTER ROOM RESULT "+JSON.stringify(m))}
   else if(m.type==="room.leave.result"){const ok=m.ok===true||m.data?.ok===true||m.data?.left===true||m.success===true;if(ok){clients[i].inRoom=false;log(i,"LEAVE ROOM OK")}else log(i,"LEAVE ROOM RESULT "+JSON.stringify(m))}
   else if(m.type==="session.replaced"){clients[i].loggedIn=false;clients[i].inRoom=false;stopPing(i);status(i,"REPLACED","error")}
-  else if(m.type==="error"){clients[i].loggedIn=false;clients[i].inRoom=false;stopPing(i);status(i,"ERROR","error");log(i,"API ERROR "+JSON.stringify(m))}
+  else if(m.type==="error"){
+    log(i,"API ERROR "+JSON.stringify(m));
+    const c=clients[i];
+    // Ordinary API/application errors do not invalidate an established WS session.
+    if(c.loggedIn && c.ws?.readyState===WebSocket.OPEN){
+      status(i,"API WARNING","warning");
+    }else{
+      c.loggedIn=false;c.inRoom=false;stopPing(i);status(i,"ERROR","error");
+    }
+  }
 }
 
 let autoTargetLocked=false;

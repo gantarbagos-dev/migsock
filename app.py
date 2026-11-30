@@ -384,7 +384,7 @@ def _is_confirmed_kicked_event(payload):
         "has been kicked", "was kicked", "have been kicked", "kicked from the room"
     ))
 
-async def mark_confirmed_kick(payload, session_id):
+async def mark_confirmed_kick(payload, session_id, source_username=None):
     if not _is_confirmed_kicked_event(payload):
         return None
     typ, room, target, status = _kick_event_info(payload)
@@ -407,6 +407,13 @@ async def mark_confirmed_kick(payload, session_id):
             if target_key not in events:
                 continue
             kicked_targets = state.setdefault("kicked", set())
+            # Keep the aggregate result for replacement selection/UI, but also
+            # record confirmation against the exact upstream WS that received it.
+            # Independent WS controllers must not stop because another WS saw
+            # the same target event first.
+            if source_username:
+                ws_key = str(source_username).strip().casefold()
+                state.setdefault("kicked_by_socket", {}).setdefault(ws_key, set()).add(target_key)
             if target_key not in kicked_targets:
                 kicked_targets.add(target_key)
                 events[target_key].set()
@@ -1112,7 +1119,7 @@ def _launch_kick_job(session_id, data):
             if not ACTIVE_KICK_JOBS[job_key]:
                 ACTIVE_KICK_JOBS.pop(job_key, None)
     task.add_done_callback(_job_done)
-    return {"ok":True,"accepted":True,"jobId":job_id,"websockets":len(socket_entries),"targets":len(targets),"loop":loops,"kickLimitPerWs":kick_limit_per_ws,"delaySocket":delay_socket,"socketApplyEvery":socket_apply_every,"targetApplyEvery":target_apply_every,"delayTarget":delay_target,"delaySocketSplit":delay_socket_split,"delayTargetSplit":delay_target_split,"targetOrder":target_order,"split":split,"splitTimerMs":split_timer_ms,"dispatch":"asyncio.gather","transport":"browser-ws-events"}, 202
+    return {"ok":True,"accepted":True,"jobId":job_id,"websockets":len(socket_entries),"targets":len(targets),"loop":loops,"kickLimitPerWs":kick_limit_per_ws,"delaySocket":delay_socket,"socketApplyEvery":socket_apply_every,"targetApplyEvery":target_apply_every,"delayTarget":delay_target,"delaySocketSplit":delay_socket_split,"delayTargetSplit":delay_target_split,"targetOrder":target_order,"split":split,"splitTimerMs":split_timer_ms,"dispatch":"independent-per-websocket-controller","transport":"per-websocket-queue-writer"}, 202
 
 @require_auth
 async def kick_loop(request):
@@ -1122,6 +1129,19 @@ async def kick_loop(request):
         return json_response({"ok": False, "error": "JSON tidak valid"}, status=400)
     body, status = _launch_kick_job(request.get("session_id"), data)
     return json_response(body, status=status)
+
+@require_auth
+async def kick_status(request):
+    """Return authoritative active KICK ALL state for the current account."""
+    session_id = request.get("session_id")
+    active_jobs = []
+    for (owner_id, room_key), handles in list(ACTIVE_KICK_TASK_HANDLES.items()):
+        if owner_id != session_id:
+            continue
+        for job_id, task in list(handles.items()):
+            if task is not None and not task.done():
+                active_jobs.append({"jobId": job_id, "room": room_key})
+    return json_response({"ok": True, "running": bool(active_jobs), "jobs": active_jobs})
 
 async def _run_kick_job(job_id, session_id, room, targets, socket_entries, loops, kick_limit_per_ws, delay_socket, socket_apply_every, target_apply_every, delay_target, delay_socket_split=None, delay_target_split=None, split=False, split_timer_ms=3000):
     # Keep worker failures observable by the frontend instead of leaving a
@@ -1211,6 +1231,7 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
         "sessionId": session_id,
         "targets": list(targets),
         "kicked": set(),
+        "kicked_by_socket": {},
         "claimed": set(),
         "events": {t.casefold(): asyncio.Event() for t in targets},
         "replacement_tasks": set(),
@@ -1237,7 +1258,10 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
         # so it did not close the later enqueue race; dropping it removes one
         # contended lock acquisition per target/socket without changing order,
         # queue backpressure, rate limiting, or confirmation handling.
-        if replacement_state.get("stopped") or target_key in replacement_state["kicked"]:
+        socket_kicked = replacement_state.get("kicked_by_socket", {}).get(
+            str(ws_name).strip().casefold(), set()
+        )
+        if replacement_state.get("stopped") or target_key in socket_kicked:
             return False
         queue = socket_queues.get(id(ws))
         if queue is None:
@@ -1384,92 +1408,94 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
                 "state": "finished",
             })
 
-    async def run_phase(phase_index, phase_group):
-        """Run one WS group independently so the second can start on its timer."""
-        nonlocal loops_completed
-        current_phase_group_local = phase_group
+    socket_loop_counts = {}
+
+    async def run_socket_loop(ws_name, ws, phase_index):
+        """Run one independent target/loop controller for exactly one WS."""
+        phase_target_delay = delay_target if phase_index == 0 else delay_target_split
+        target_delay_interval = min(10, max(1, int(target_apply_every)))
+        ws_key = str(ws_name).strip().casefold()
         loop_no = 0
         processed_target_count = 0
-        phase_target_delay = delay_target if phase_index == 0 else delay_target_split
-        phase_target_tasks = set()
+        queue = socket_queues.get(id(ws))
+        if queue is None:
+            return 0
 
-        def release_phase_target_task(task):
-            phase_target_tasks.discard(task)
-            if not task.cancelled():
-                try:
-                    task.exception()
-                except Exception:
-                    pass
-
-        while loop_no < loops and not replacement_state.get("stopped"):
-            active_sockets = [(name, ws) for name, ws in current_phase_group_local if not ws.closed]
-            if not active_sockets:
-                print(f"[KICK JOB] no active sockets job={job_id} phase={phase_index + 1}", flush=True)
-                break
-
+        while loop_no < loops and not replacement_state.get("stopped") and not ws.closed:
             loop_no += 1
+            socket_loop_counts[ws_key] = loop_no
             for batch_start in range(0, len(targets), 10):
-                if replacement_state.get("stopped"):
+                if replacement_state.get("stopped") or ws.closed:
                     break
-                batch_targets = [
-                    target for target in targets[batch_start:batch_start + 10]
-                    if phase_index > 0 or not target_is_kicked(target)
-                ]
-                if not batch_targets:
-                    continue
-
+                batch_targets = targets[batch_start:batch_start + 10]
                 for target_index, target in enumerate(batch_targets):
-                    if replacement_state.get("stopped"):
+                    if replacement_state.get("stopped") or ws.closed:
                         break
-                    target_task = asyncio.create_task(
-                        fanout_target(target, group_override=current_phase_group_local,
-                                      phase_index_override=phase_index)
-                    )
-                    phase_target_tasks.add(target_task)
-                    target_task.add_done_callback(release_phase_target_task)
-                    processed_target_count += 1
+                    already_confirmed_here = target.casefold() in replacement_state.get(
+                        "kicked_by_socket", {}
+                    ).get(ws_key, set())
+                    if already_confirmed_here:
+                        continue
 
+                    await send_direct(
+                        ws_name, ws, target, get_serialized_kick_payload(target)
+                    )
+                    processed_target_count += 1
                     has_more_targets = (
                         target_index + 1 < len(batch_targets)
                         or batch_start + 10 < len(targets)
                         or loop_no < loops
                     )
-                    if (processed_target_count % target_delay_interval == 0 and has_more_targets
-                            and phase_target_delay and not replacement_state.get("stopped")):
+                    if (processed_target_count % target_delay_interval == 0
+                            and has_more_targets and phase_target_delay
+                            and not replacement_state.get("stopped")):
                         await asyncio.sleep(phase_target_delay / 1000.0)
 
-        if phase_target_tasks:
-            await asyncio.gather(*tuple(phase_target_tasks), return_exceptions=True)
-            phase_target_tasks.clear()
+        # Each controller waits only for its own writer queue. A slow WS cannot
+        # hold another WS controller at a shared group barrier.
+        await queue.join()
+        return loop_no
 
-        # Wait only for replacement work and writer queues belonging to this group.
-        while replacement_state.get("replacement_tasks") and not replacement_state.get("stopped"):
-            pending = list(replacement_state["replacement_tasks"])
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
-
-        if socket_queues:
-            await asyncio.gather(*(socket_queues[id(ws)].join()
-                                   for _name, ws in phase_group
-                                   if id(ws) in socket_queues), return_exceptions=True)
-        loops_completed = max(loops_completed, loop_no)
+    async def run_socket_group(phase_index, phase_group):
+        """Start independent controllers for each WS in this split group."""
+        controllers = [
+            asyncio.create_task(
+                run_socket_loop(name, ws, phase_index),
+                name=f"kick-loop-{job_id}-{name}",
+            )
+            for name, ws in phase_group
+            if ws is not None and not ws.closed and id(ws) in socket_queues
+        ]
+        if not controllers:
+            return []
+        return await asyncio.gather(*controllers, return_exceptions=True)
 
     try:
         if len(phase_groups) > 1:
-            # Start Group 1 first. The split timer begins as soon as its phase
-            # coroutine has been scheduled, while Group 1 continues working.
-            group1_task = asyncio.create_task(run_phase(0, phase_groups[0]))
+            # Group 1 gets its own per-WS controllers immediately. Group 2
+            # starts on the existing split timer, without waiting for Group 1.
+            group1_task = asyncio.create_task(
+                run_socket_group(0, phase_groups[0]),
+                name=f"kick-group1-{job_id}",
+            )
             await asyncio.sleep(0)
             await wait_split_timer()
             if replacement_state.get("stopped"):
                 await asyncio.gather(group1_task, return_exceptions=True)
             else:
-                # Group 2 starts when the timer reaches zero; it does not wait
-                # for Group 1 to finish its remaining targets/loops.
-                group2_task = asyncio.create_task(run_phase(1, phase_groups[1]))
+                group2_task = asyncio.create_task(
+                    run_socket_group(1, phase_groups[1]),
+                    name=f"kick-group2-{job_id}",
+                )
                 await asyncio.gather(group1_task, group2_task, return_exceptions=True)
         else:
-            await run_phase(0, phase_groups[0])
+            await run_socket_group(0, phase_groups[0])
+
+        # Replacement sends are separate from the independent base controllers.
+        while replacement_state.get("replacement_tasks") and not replacement_state.get("stopped"):
+            pending = list(replacement_state["replacement_tasks"])
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
 
     finally:
         for queue in socket_queues.values():
@@ -1488,8 +1514,9 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
             "jobId": job_id,
             "room": room,
             "stopped": bool(replacement_state.get("stopped")),
-            "loopsCompleted": loop_no,
-            "mode": "hybrid-sharded-single-writer-bounded-queue",
+            "loopsCompleted": max(socket_loop_counts.values(), default=0),
+            "perSocketLoops": dict(socket_loop_counts),
+            "mode": "independent-per-websocket-loop-single-writer-bounded-queue",
         })
         replacement_state["stopped"] = True
         job_key = (session_id, room_key)
@@ -2062,7 +2089,7 @@ async def proxy(request):
                     # Confirmation events are processed after forwarding, as before.
                     if payload is not None and inspect_confirmation:
                         try:
-                            confirmed = await mark_confirmed_kick(payload, session_id)
+                            confirmed = await mark_confirmed_kick(payload, session_id, upstream_username)
                             if confirmed:
                                 await publish_browser_event(session_id, {
                                     "type": "kick.target.confirmed",
@@ -2088,6 +2115,13 @@ async def proxy(request):
                 elif msg.type in (WSMsgType.CLOSED, WSMsgType.ERROR):
                     print(f"UPSTREAM END type={msg.type} exception={upstream.exception()!r}", flush=True)
                     break
+            # The upstream transport has ended. Close the browser-side proxy too;
+            # otherwise the UI can remain OPEN even though its upstream WS is gone.
+            if not browser.closed:
+                try:
+                    await browser.close(code=1011, message=b"upstream websocket closed")
+                except Exception:
+                    pass
             if browser.closed and upstream is not None:
                 detached_resource = DETACHED_UPSTREAM.pop(id(upstream), None)
                 detached_ping = detached_resource.get("ping_task") if detached_resource else ping_task
@@ -2123,7 +2157,11 @@ async def proxy(request):
         async for msg in browser:
             if msg.type == WSMsgType.TEXT:
                 if upstream.closed:
-                    await browser.send_json({"type":"proxy.error","data":{"stage":"upstream_send","message":"upstream socket is closed"}}, dumps=json_dumps)
+                    try:
+                        await browser.send_json({"type":"proxy.error","data":{"stage":"upstream_send","message":"upstream socket is closed"}}, dumps=json_dumps)
+                    finally:
+                        if not browser.closed:
+                            await browser.close(code=1011, message=b"upstream socket is closed")
                     break
                 try:
                     payload = json_loads(msg.data)
@@ -2265,6 +2303,7 @@ app.router.add_delete("/api/admin/users/{username}", admin_delete_user)
 app.router.add_get("/health", health)
 app.router.add_get("/ws", proxy)
 app.router.add_post("/api/kick-loop", kick_loop)
+app.router.add_get("/api/kick-status", kick_status)
 app.router.add_post("/api/target-generate", generate_targets)
 app.router.add_post("/api/kick-auto-config", configure_auto_kick)
 app.router.add_post("/api/kick-auto-reset", reset_auto_kick_countdown)
