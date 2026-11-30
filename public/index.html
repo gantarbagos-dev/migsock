@@ -962,9 +962,9 @@ document.addEventListener('DOMContentLoaded',()=>{
       <div class="field"><label>&nbsp;</label><button id="leaveAll">LEAVE ALL</button></div>
       <div class="field"><label>&nbsp;</label><button id="listRoom" class="green">LIST USER</button></div>
     </div>
-    <div class="section-heading compact-heading"><div class="section-icon">⏱️</div><div class="field countdown-field"><input id="countdown" aria-label="Countdown" type="number" min="0" value="0" readonly></div><button id="resetCountdown" class="reset-timer countdown-reset-inline" title="Reset tampilan countdown" aria-label="Reset tampilan countdown">↻</button></div>
+    <div class="section-heading compact-heading"><div class="section-icon">⏱️</div><div class="field countdown-field"><input id="countdown" aria-label="Countdown" type="number" min="0" max="60000" value="60000" readonly></div><button id="resetCountdown" class="reset-timer countdown-reset-inline" title="Reset tampilan countdown" aria-label="Reset tampilan countdown">↻</button></div>
     <div class="room-timer-row">
-      <div class="field"><label for="timerKickall">Timer KickAll</label><input id="timerKickall" type="number" min="0" value="1500"></div>
+      <div class="field"><label for="timerKickall">Timer KickAll (ms)</label><input id="timerKickall" type="number" min="0" value="1500"></div>
       <div class="field"><label for="kickLimitPerWs">Kick Limit/500ms/WS</label><input id="kickLimitPerWs" type="number" min="1" max="200" value="150"></div>
     </div>
     <div class="duel-settings-row">
@@ -1295,7 +1295,7 @@ let autoTargetTimer=null;
 let autoTargetCycle=0;
 let participantExpected=new Set();
 let participantReceived=new Set();
-const COUNTDOWN_DEFAULT=0;
+const COUNTDOWN_DEFAULT=60000;
 let frontendCountdownDeadline=0;
 let frontendCountdownInterval=null;
 let lastFrontendCountdownKey="";
@@ -1393,26 +1393,7 @@ function resetCountdownTimer(){
   stopCountdown(true);
   log(0,'Tampilan countdown direset; menunggu timer resmi dari API MIG33');
 }
-function countdownRemainingFromEvent(m){
-  const d=kickEventData(m);
-  const candidates=[m?.status_message,m?.data?.status_message,m?.message,m?.data?.message,d.status];
-  for(const value of candidates){
-    const match=String(value??'').match(/\b(\d+)\s*(?:s|sec|secs|second|seconds)\s+remaining\.?/i);
-    if(match)return Math.max(0,Math.min(COUNTDOWN_DEFAULT,Number(match[1])*1000));
-  }
-  const n=Number(m?.remaining_ms??m?.data?.remaining_ms);
-  if(Number.isFinite(n)&&n>=0)return Math.min(COUNTDOWN_DEFAULT,n);
-  return COUNTDOWN_DEFAULT;
-}
-function startCountdownFromKick(m){
-  const d=kickEventData(m);
-  const eventKey=kickEventKey(m);
-  const duration=countdownRemainingFromEvent(m);
-  // Frontend display uses a monotonic local deadline, so it keeps counting
-  // smoothly even if the backend/WebSocket connection drops or updates arrive late.
-  startFrontendCountdown(duration,eventKey);
-  log(0,'Event kick diterima; countdown frontend berjalan lokal');
-}
+// Countdown is received from the backend only; no browser-side fallback timer.
 let autoConfigSyncBusy=false;
 let lastBackendAutoConfigPayload="";
 let lastBackendAutoConfigAt=0;
