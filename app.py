@@ -644,13 +644,18 @@ def all_active_ws_usernames(exclude_session=None):
 
 async def send_kick(ws, room, target, max_per_window=None, serialized_payload=None,
                     job_state=None):
-    """Send one room.kick under one strict, global rolling limit per WS.
+    """Send one room.kick under a strict, global rolling limit per WS.
 
-    Every KickAll job sharing this upstream WS uses the same timestamp deque
-    and the strictest limit observed for the lifetime of this WS. The number
-    reserved in any rolling 500ms window is always strictly less than the
-    textbox value (N means at most N-1 sends). Failed/ambiguous writes consume
-    their reservation so retries cannot bypass the cap.
+    The per-WS send lock is acquired before checking/reserving a rate slot and
+    remains held through the actual write. Therefore every concurrent job sees
+    the same rolling window, and timestamps represent actual send starts rather
+    than enqueue/lock-wait times. A textbox value N permits at most N-1 sends
+    in every rolling 500ms window.
+
+    Only acquisition of the send lock is timed out. The actual WebSocket frame
+    write is never cancelled by wait_for(), because cancelling a partially
+    written frame can damage an otherwise healthy connection. Failed or
+    ambiguous writes still consume their reserved slot.
     """
     requested_limit = KICK_MAX_PER_WINDOW if max_per_window is None else min(
         KICK_MAX_PER_WINDOW, max(1, int(max_per_window))
@@ -663,62 +668,69 @@ async def send_kick(ws, room, target, max_per_window=None, serialized_payload=No
         timestamps = deque()
         state["timestamps"] = timestamps
 
+    send_lock = UPSTREAM_SEND_LOCKS.setdefault(wsid, asyncio.Lock())
     loop = asyncio.get_running_loop()
+
     while True:
         if ws.closed or (job_state is not None and job_state.get("stopped")):
             return False
-        async with rate_lock:
+
+        try:
+            await asyncio.wait_for(send_lock.acquire(), timeout=KICK_SEND_TIMEOUT)
+        except asyncio.TimeoutError:
+            print(f"[KICK SEND LOCK TIMEOUT] ws={wsid} timeout={KICK_SEND_TIMEOUT:g}s", flush=True)
+            return False
+
+        wait_for = None
+        try:
             if ws.closed or (job_state is not None and job_state.get("stopped")):
                 return False
-            # Shared by all jobs on this WS; never let a concurrent job raise
-            # the cap above a stricter textbox value already applied.
-            global_limit = min(int(state.get("global_limit", requested_limit)), requested_limit)
-            state["global_limit"] = global_limit
-            strict_cap = global_limit - 1
-            # A textbox value of 1 intentionally permits zero sends because
-            # the requirement is strictly below the configured value.
-            if strict_cap <= 0:
-                return False
-            now = loop.time()
-            cutoff = now - KICK_WINDOW_SECONDS
-            # A timestamp exactly 500ms old is outside the rolling window.
-            while timestamps and timestamps[0] <= cutoff:
-                timestamps.popleft()
-            if len(timestamps) < strict_cap:
-                # Reserve under the shared lock; failed sends remain counted.
-                timestamps.append(now)
-                break
-            wait_for = max(0.001, timestamps[0] + KICK_WINDOW_SECONDS - now)
-        # Do not hold the rate lock while waiting for the next rolling slot.
+
+            async with rate_lock:
+                # The strictest textbox value seen during this WS lifetime is
+                # shared by every job; a concurrent job cannot raise the cap.
+                global_limit = min(
+                    int(state.get("global_limit", requested_limit)), requested_limit
+                )
+                state["global_limit"] = global_limit
+                strict_cap = global_limit - 1
+
+                # N=1 intentionally means zero sends, because count must stay < N.
+                if strict_cap <= 0:
+                    return False
+
+                now = loop.time()
+                cutoff = now - KICK_WINDOW_SECONDS
+                while timestamps and timestamps[0] <= cutoff:
+                    timestamps.popleft()
+
+                if len(timestamps) < strict_cap:
+                    # Reserve at the actual send boundary while owning send_lock.
+                    timestamps.append(now)
+                else:
+                    wait_for = max(
+                        0.001,
+                        timestamps[0] + KICK_WINDOW_SECONDS - now,
+                    )
+
+            if wait_for is None:
+                # Recheck stop/close immediately before starting the frame.
+                if ws.closed or (job_state is not None and job_state.get("stopped")):
+                    return False
+                if serialized_payload is None:
+                    await ws.send_json({
+                        "type": "room.kick",
+                        "room": room,
+                        "target_username": target,
+                    }, dumps=json_dumps)
+                else:
+                    await ws.send_str(serialized_payload)
+                return True
+        finally:
+            send_lock.release()
+
+        # No send lock is held while waiting for the next rolling-window slot.
         await asyncio.sleep(wait_for)
-
-    async def _send_with_shared_lock():
-        send_lock = UPSTREAM_SEND_LOCKS.setdefault(wsid, asyncio.Lock())
-        async with send_lock:
-            if ws.closed or (job_state is not None and job_state.get("stopped")):
-                return False
-            if serialized_payload is None:
-                await ws.send_json({
-                    "type": "room.kick",
-                    "room": room,
-                    "target_username": target,
-                }, dumps=json_dumps)
-            else:
-                await ws.send_str(serialized_payload)
-        return True
-
-    try:
-        # Keep the prior timeout scope: socket-lock acquisition and actual write,
-        # not intentional waiting for a rate-limit slot.
-        return await asyncio.wait_for(
-            _send_with_shared_lock(), timeout=KICK_SEND_TIMEOUT
-        )
-    except asyncio.TimeoutError:
-        print(f"[KICK SEND TIMEOUT/ERROR] ws={wsid} timeout={KICK_SEND_TIMEOUT:g}s", flush=True)
-        return False
-    except (ConnectionError, OSError):
-        print(f"[KICK SEND TIMEOUT/ERROR] ws={wsid} connection error", flush=True)
-        return False
 
 # Shared per-WebSocket dispatcher. All KickAll jobs feed this one unbounded
 # queue, so two jobs cannot create competing writers for the same upstream WS.
@@ -1310,6 +1322,18 @@ def _launch_kick_job(session_id, data):
     if active or job_key in ACTIVE_KICK_TASKS:
         active_ids = list(ACTIVE_KICK_TASKS.get(job_key, [])) if isinstance(ACTIVE_KICK_TASKS.get(job_key), list) else []
         return {"ok":False,"error":"Masih ada job aktif untuk room ini","active":True,"jobIds":active_ids}, 409
+
+    # Register this job's limit synchronously before its worker is scheduled.
+    # If multiple rooms/jobs share a WS, the strictest requested textbox value
+    # is applied globally before any newly-enqueued target can be sent.
+    for _ws_name, ws in socket_entries:
+        if ws is None or getattr(ws, "closed", False):
+            continue
+        wsid = id(ws)
+        rate_state = KICK_RATE_STATE.setdefault(wsid, {"timestamps": deque()})
+        prior_limit = int(rate_state.get("global_limit", kick_limit_per_ws))
+        rate_state["global_limit"] = min(prior_limit, kick_limit_per_ws)
+
     job_id = uuid.uuid4().hex[:12]
     ACTIVE_KICK_TASKS[job_key] = [job_id]
     task = asyncio.create_task(_run_kick_job(job_id, session_id, room, list(targets), socket_entries, loops, kick_limit_per_ws, delay_socket, socket_apply_every, target_apply_every, delay_target, delay_socket_split, delay_target_split, split, split_timer_ms))

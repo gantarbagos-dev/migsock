@@ -38,7 +38,7 @@ Pemeriksaan instalasi:
 
 ## Pengaturan timeout KICK ALL
 
-- `KICK_SEND_TIMEOUT` — batas waktu untuk memperoleh lock pengiriman dan menyelesaikan penulisan pesan ke upstream WebSocket. Default versi ini `5.0` detik; nilai yang diterima `0.1`–`30` detik.
+- `KICK_SEND_TIMEOUT` — batas waktu untuk memperoleh lock pengiriman WebSocket. Timeout ini tidak membatalkan frame yang sudah mulai ditulis, agar pembatalan di tengah frame tidak merusak koneksi. Default `5.0` detik; nilai yang diterima `0.1`–`30` detik.
 - Timeout ini **bukan** waktu tunggu konfirmasi target benar-benar keluar dari room. Konfirmasi tetap bergantung pada event upstream (`room.participant.kicked` / event sejenis), dan controller saat ini tidak menunggu event tersebut per target.
 - Batas rate tetap `200` percobaan per WebSocket dalam jendela `500` ms, kecuali nilai per job lebih rendah.
 
