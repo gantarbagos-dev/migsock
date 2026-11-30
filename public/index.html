@@ -962,7 +962,7 @@ document.addEventListener('DOMContentLoaded',()=>{
       <div class="field"><label>&nbsp;</label><button id="leaveAll">LEAVE ALL</button></div>
       <div class="field"><label>&nbsp;</label><button id="listRoom" class="green">LIST USER</button></div>
     </div>
-    <div class="section-heading compact-heading"><div class="section-icon">⏱️</div><div class="field countdown-field"><input id="countdown" aria-label="Countdown" type="number" min="0" value="60000" readonly></div><button id="resetCountdown" class="reset-timer countdown-reset-inline" title="Reset Countdown ke 60000" aria-label="Reset Countdown ke 60000">↻</button></div>
+    <div class="section-heading compact-heading"><div class="section-icon">⏱️</div><div class="field countdown-field"><input id="countdown" aria-label="Countdown" type="number" min="0" value="0" readonly></div><button id="resetCountdown" class="reset-timer countdown-reset-inline" title="Reset tampilan countdown" aria-label="Reset tampilan countdown">↻</button></div>
     <div class="room-timer-row">
       <div class="field"><label for="timerKickall">Timer KickAll</label><input id="timerKickall" type="number" min="0" value="1500"></div>
       <div class="field"><label for="kickLimitPerWs">Kick Limit/500ms/WS</label><input id="kickLimitPerWs" type="number" min="1" max="200" value="150"></div>
@@ -1239,9 +1239,13 @@ function dispatchSocketEvent(m,i){
     syncCountdownFromBackend(m);
     return;
   }
-  if(m.type==="kick.countdown.reset" || m.type==="kick.countdown.finished" || m.type==="kick.countdown.cancelled" || m.type==="kick.countdown.fired" || m.type==="kick.countdown.error"){
+  if(m.type==="kick.countdown.reset" || m.type==="kick.countdown.finished" || m.type==="kick.countdown.cancelled" || m.type==="kick.countdown.fired" || m.type==="kick.countdown.error" || m.type==="kick.countdown.unavailable"){
     if(m.type==="kick.countdown.reset" || m.type==="kick.countdown.cancelled" || m.type==="kick.countdown.error") stopCountdown(true);
     else stopCountdown(false);
+    if(m.type==="kick.countdown.unavailable"){
+      setCountdownValue(0);
+      log(0,"Timer API MIG33 tidak tersedia/valid; Auto KICK ALL tidak dijalankan.");
+    }
     if(m.type==="kick.countdown.error") log(0,"Backend countdown error: "+(m.error||"unknown"));
     return;
   }
@@ -1266,7 +1270,8 @@ function dispatchSocketEvent(m,i){
     else status(i,"PROXY ERROR","error");
     return;
   }
-  if(isKickEvent(m)){startCountdownFromKick(m)}
+  // Do not start a browser-local countdown from raw upstream events.
+  // The backend timer events are the only source of countdown display/trigger.
   if(handleParticipants(m,i))return;
   if(m.type==="auth.required"){log(i,"RECV auth.required");send(i,{type:"developer.login",username:cred(i).username,password:cred(i).password},true)}
   else if(m.type==="session.ready"){clients[i].loggedIn=true;clients[i].inRoom=false;status(i,"ONLINE","online");send(i,{type:"wallet.balance"},true);log(i,"LOGIN OK")}
@@ -1290,7 +1295,7 @@ let autoTargetTimer=null;
 let autoTargetCycle=0;
 let participantExpected=new Set();
 let participantReceived=new Set();
-const COUNTDOWN_DEFAULT=60000;
+const COUNTDOWN_DEFAULT=0;
 let frontendCountdownDeadline=0;
 let frontendCountdownInterval=null;
 let lastFrontendCountdownKey="";
@@ -1386,7 +1391,7 @@ function stopCountdown(reset=true){
 }
 function resetCountdownTimer(){
   stopCountdown(true);
-  log(0,'Countdown di-reset ke 60000 dan berhenti');
+  log(0,'Tampilan countdown direset; menunggu timer resmi dari API MIG33');
 }
 function countdownRemainingFromEvent(m){
   const d=kickEventData(m);
