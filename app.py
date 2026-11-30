@@ -826,29 +826,69 @@ async def publish_browser_event(session_id, payload):
 
 
 def _auto_kick_event_info(payload):
+    """Extract an authoritative countdown from a Developer MIG33 event.
+
+    Priority: explicit remaining_ms from the API, then a duration embedded in
+    the API status text. No local/configured countdown fallback is permitted.
+    """
     if not isinstance(payload, dict):
         return None
     data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
     typ = str(payload.get("type", data.get("type", data.get("event_type", "")))).strip().lower()
-    status = str(payload.get("status_message", payload.get("message", data.get("status_message", data.get("message", ""))))).strip().lower()
+    status_raw = payload.get("status_message", payload.get("message", data.get("status_message", data.get("message", ""))))
+    status = str(status_raw or "").strip().lower()
     room = str(payload.get("room", data.get("room", ""))).strip()
     if typ != "room.kick.state" or "a vote to kick" not in status:
         return None
-    duration_ms = 60000
-    candidates = (payload.get("status_message"), payload.get("message"), data.get("status_message"), data.get("message"), status)
-    for value in candidates:
-        match = re.search(r"\b(\d+)\s*(?:s|sec|secs|second|seconds)\s+remaining\.?", str(value or ""), re.I)
-        if match:
-            duration_ms = max(0, min(60000, int(match.group(1)) * 1000))
-            break
-    else:
-        remaining = payload.get("remaining_ms", data.get("remaining_ms"))
+
+    duration_ms = None
+    source = None
+    # Prefer the machine-readable API field over human-readable status text.
+    for candidate in (payload.get("remaining_ms"), data.get("remaining_ms")):
+        if candidate is None:
+            continue
         try:
-            if remaining is not None and int(remaining) >= 0:
-                duration_ms = min(60000, int(remaining))
-        except (TypeError, ValueError):
-            pass
-    return {"type": typ, "status": status, "room": room, "time": str(payload.get("time", data.get("time", data.get("timestamp", "")))), "duration_ms": duration_ms}
+            numeric = float(candidate)
+            if numeric >= 0 and numeric < 3_600_000:
+                duration_ms = int(numeric)
+                source = "api.remaining_ms"
+                break
+        except (TypeError, ValueError, OverflowError):
+            continue
+
+    if duration_ms is None:
+        candidates = (
+            payload.get("status_message"), payload.get("message"),
+            data.get("status_message"), data.get("message"),
+        )
+        for value in candidates:
+            match = re.search(
+                r"\b(\d+)\s*(?:ms|milliseconds?)\s+remaining\b|"
+                r"\b(\d+)\s*(?:s|sec|secs|second|seconds)\s+remaining\.?",
+                str(value or ""), re.I,
+            )
+            if match:
+                if match.group(1) is not None:
+                    duration_ms = int(match.group(1))
+                else:
+                    duration_ms = int(match.group(2)) * 1000
+                if duration_ms < 0 or duration_ms >= 3_600_000:
+                    return None
+                source = "api.status_message"
+                break
+
+    # Missing/invalid API timer data must not silently become 60 seconds.
+    if duration_ms is None:
+        return None
+
+    return {
+        "type": typ,
+        "status": status,
+        "room": room,
+        "time": str(payload.get("time", data.get("time", data.get("timestamp", "")))),
+        "duration_ms": duration_ms,
+        "timer_source": source,
+    }
 
 def _event_age_ms(event_time):
     """Estimate event age from an explicit upstream timestamp using VPS wall time.
@@ -987,8 +1027,23 @@ async def _run_auto_countdown(session_id, room_key, event_key, duration_ms, trig
             AUTO_KICK_TIMERS.pop((session_id, room_key), None)
 
 async def handle_auto_kick_event(payload, session_id):
+    if not session_id:
+        return
     info = _auto_kick_event_info(payload)
-    if not info or not session_id:
+    if not info:
+        # A vote event without a parseable API timer is informational only.
+        # Never start KickAll using countdownMs or an invented default.
+        if isinstance(payload, dict):
+            data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+            typ = str(payload.get("type", data.get("type", data.get("event_type", "")))).strip().lower()
+            status = str(payload.get("status_message", payload.get("message", data.get("status_message", data.get("message", ""))))).strip().lower()
+            if typ == "room.kick.state" and "a vote to kick" in status:
+                await publish_browser_event(session_id, {
+                    "type":"kick.countdown.unavailable",
+                    "room":str(payload.get("room", data.get("room", ""))).strip(),
+                    "reason":"API timer field/status duration missing or invalid",
+                })
+                print(f"[AUTO COUNTDOWN] unavailable session={session_id[:8]}: API timer missing/invalid; KickAll not triggered", flush=True)
         return
     cfg = AUTO_KICK_CONFIGS.get(session_id)
     if not isinstance(cfg, dict):
@@ -1006,11 +1061,18 @@ async def handle_auto_kick_event(payload, session_id):
         # A timer already active for this room is authoritative; repeated state
         # messages with changing timestamps must not restart its deadline.
         return
-    event_duration_ms = max(0, min(60000, int(info.get("duration_ms", cfg.get("countdownMs", 60000)))))
+    event_duration_ms = int(info["duration_ms"])
     event_age_ms = _event_age_ms(info.get("time"))
     # Subtract time elapsed since the event was generated. Convert the adjusted
     # duration to a monotonic deadline once; later wall-clock changes cannot move it.
     duration_ms = max(0, event_duration_ms - event_age_ms)
+    if duration_ms <= 0:
+        await publish_browser_event(session_id, {
+            "type":"kick.countdown.unavailable", "room":room,
+            "reason":"API timer sudah kedaluwarsa saat diterima",
+        })
+        print(f"[AUTO COUNTDOWN] expired event session={session_id[:8]} room={room!r}; KickAll not triggered", flush=True)
+        return
     trigger_ms = max(0, min(duration_ms, int(cfg.get("timerKickall", 1500))))
     loop = asyncio.get_running_loop()
     deadline = loop.time() + duration_ms / 1000.0
@@ -1022,7 +1084,7 @@ async def handle_auto_kick_event(payload, session_id):
         "trigger_deadline":deadline - (trigger_ms / 1000.0),
         "created_monotonic":loop.time(),
     }
-    print(f"[AUTO COUNTDOWN] started session={session_id[:8]} room={room!r} event_duration={event_duration_ms}ms event_age={event_age_ms}ms remaining={duration_ms}ms trigger={trigger_ms}ms", flush=True)
+    print(f"[AUTO COUNTDOWN] started session={session_id[:8]} room={room!r} source={info.get('timer_source')} event_duration={event_duration_ms}ms event_age={event_age_ms}ms remaining={duration_ms}ms trigger={trigger_ms}ms", flush=True)
 
 def _apply_target_order(targets, mode="ascending"):
     """Return a fresh target list in the requested order; default preserves input order."""

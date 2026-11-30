@@ -47,3 +47,12 @@ Contoh override saat menjalankan:
 ```bash
 KICK_SEND_TIMEOUT=8 ./start.sh
 ```
+
+## Timer Auto KICK ALL dari Developer MIG33 API
+
+- Backend hanya memulai countdown dari event `room.kick.state` yang berisi timer API yang valid.
+- Prioritas sumber waktu: `remaining_ms` dari payload API, lalu durasi yang tertulis di `status_message`/`message` API.
+- Jika kedua sumber tersebut tidak tersedia atau tidak valid, countdown ditandai tidak tersedia dan Auto KICK ALL tidak dijalankan.
+- `countdownMs` yang dikirim antarmuka masih diterima demi kompatibilitas API lama, tetapi tidak digunakan sebagai timer pengganti.
+- Timestamp event Unix (detik/milidetik) atau ISO-8601 dengan zona waktu dipakai untuk mengurangi umur event sebelum membuat deadline monotonic backend.
+- Browser hanya menampilkan update countdown dari backend; event mentah dari upstream tidak lagi memulai timer lokal.
