@@ -1141,7 +1141,7 @@ async def configure_auto_kick(request):
         # launch as soon as API countdown remaining_ms <= trigger_ms.
         trigger_ms = max(0, min(countdown_ms, int(data.get("timerKickall", 1500))))
         loops = max(1, min(200, int(data.get("loop", 1))))
-        limit = min(KICK_MAX_PER_WINDOW, max(1, int(data.get("kickLimitPerWs") or 50)))
+        limit = min(KICK_MAX_PER_WINDOW, max(1, int(data.get("kickLimitPerWs") or 200)))
         delay_socket = max(0, min(60000, int(data.get("delaySocket", 10) or 0)))
         socket_apply_every = min(10, max(1, int(data.get("socketApplyEvery") or 1)))
         target_apply_every = min(10, max(1, int(data.get("targetApplyEvery") or 1)))
@@ -1291,7 +1291,7 @@ def _launch_kick_job(session_id, data):
     targets = _normalize_target_usernames(data.get("targets", []))
     try:
         loops = max(1, min(200, int(data.get("loop", 1))))
-        kick_limit_per_ws = min(KICK_MAX_PER_WINDOW, max(1, int(data.get("kickLimitPerWs") or 50)))
+        kick_limit_per_ws = min(KICK_MAX_PER_WINDOW, max(1, int(data.get("kickLimitPerWs") or 200)))
         delay_socket = max(0, min(60000, int(data.get("delaySocket", 10) or 0)))
         socket_apply_every = min(10, max(1, int(data.get("socketApplyEvery", data.get("delaySocketApplyEvery")) or 1)))
         target_apply_every = min(10, max(1, int(data.get("targetApplyEvery", data.get("delayTargetApplyEvery")) or 1)))
