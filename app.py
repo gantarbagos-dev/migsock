@@ -983,6 +983,11 @@ async def _run_auto_countdown(session_id, room_key, event_key, duration_ms, trig
         # avoids relative-tick drift; any remaining lateness is event-loop/VPS
         # scheduling delay and is measured at the actual dispatch point.
         await _wait_until_monotonic(trigger_deadline)
+        # Enforce the requested condition directly: fire only when the API-based
+        # countdown has reached or crossed the Timer KickAll threshold.
+        remaining_at_check_ms = max(0, int((deadline - loop.time()) * 1000))
+        if remaining_at_check_ms > trigger_ms:
+            await _wait_until_monotonic(deadline - (trigger_ms / 1000.0))
         actual_fire_time = loop.time()
         lateness_ms = max(0.0, (actual_fire_time - scheduled_at) * 1000.0)
 
@@ -1106,6 +1111,8 @@ async def configure_auto_kick(request):
         room = str(data.get("room", "")).strip()
         targets = _normalize_target_usernames(data.get("targets", []))
         countdown_ms = max(0, min(60000, int(data.get("countdownMs", 60000))))
+        # TimerKickall is a remaining-time threshold in milliseconds:
+        # launch as soon as API countdown remaining_ms <= trigger_ms.
         trigger_ms = max(0, min(countdown_ms, int(data.get("timerKickall", 1500))))
         loops = max(1, min(200, int(data.get("loop", 1))))
         limit = min(KICK_MAX_PER_WINDOW, max(1, int(data.get("kickLimitPerWs") or 150)))
