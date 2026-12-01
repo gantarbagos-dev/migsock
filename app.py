@@ -65,7 +65,7 @@ WS_ROLE = {}
 KICK_RATE_LOCKS = {}
 KICK_RATE_STATE = {}
 UPSTREAM_SEND_LOCKS = {}
-# One shared unbounded KickAll queue/writer per upstream WebSocket, across jobs.
+# One shared bounded FIFO queue/writer per upstream WebSocket, across jobs.
 WS_KICK_QUEUES = {}
 WS_KICK_WRITERS = {}
 WS_KICK_ENQUEUE_LOCKS = {}
@@ -439,13 +439,13 @@ KICK_WINDOW_SECONDS = 0.5
 KICK_LIMIT_LABEL = f"{KICK_MAX_PER_WINDOW}/socket/500ms"
 # Prevent a stalled upstream WebSocket send from blocking KICKALL indefinitely.
 try:
-    KICK_SEND_TIMEOUT = float(os.environ.get("KICK_SEND_TIMEOUT", "5.0"))
+    KICK_SEND_TIMEOUT = float(os.environ.get("KICK_SEND_TIMEOUT", "0.1"))
 except (TypeError, ValueError):
-    KICK_SEND_TIMEOUT = 5.0
-# A very small timeout (the old default was 50ms) can reject healthy mobile/VPS
-# connections. Keep the setting configurable but bounded to avoid hung writers.
+    KICK_SEND_TIMEOUT = 0.1
+# 100ms lock-acquisition timeout requested for KICK sends. This is deliberately
+# short; under network or scheduler contention it can cause a send to be skipped.
 if not 0.1 <= KICK_SEND_TIMEOUT <= 30.0:
-    KICK_SEND_TIMEOUT = 5.0
+    KICK_SEND_TIMEOUT = 0.1
 BROWSER_EVENT_TIMEOUT = float(os.environ.get("BROWSER_EVENT_TIMEOUT", "0.05"))
 
 DOWNLOAD_DIRS = [
@@ -543,7 +543,7 @@ def register_socket(session_id, username, ws, role="troop"):
     WS_ROLE[id(ws)] = "bank" if str(role).lower() == "bank" else "troop"
     ACTIVE_UPSTREAM[(session_id, key)] = ws
     KICK_RATE_LOCKS.setdefault(id(ws), asyncio.Lock())
-    KICK_RATE_STATE.setdefault(id(ws), {"timestamps": deque()})
+    KICK_RATE_STATE.setdefault(id(ws), {"timestamps": deque(), "active_limits": {}})
     UPSTREAM_SEND_LOCKS.setdefault(id(ws), asyncio.Lock())
     if WS_ROLE.get(id(ws)) == "troop":
         _ensure_shared_kick_queue(ws)
@@ -662,7 +662,7 @@ async def send_kick(ws, room, target, max_per_window=None, serialized_payload=No
     )
     wsid = id(ws)
     rate_lock = KICK_RATE_LOCKS.setdefault(wsid, asyncio.Lock())
-    state = KICK_RATE_STATE.setdefault(wsid, {"timestamps": deque()})
+    state = KICK_RATE_STATE.setdefault(wsid, {"timestamps": deque(), "active_limits": {}})
     timestamps = state.get("timestamps")
     if timestamps is None:
         timestamps = deque()
@@ -687,12 +687,15 @@ async def send_kick(ws, room, target, max_per_window=None, serialized_payload=No
                 return False
 
             async with rate_lock:
-                # The strictest textbox value seen during this WS lifetime is
-                # shared by every job; a concurrent job cannot raise the cap.
+                # Recompute from jobs currently active on this WS. Completed
+                # jobs no longer leave a stale, permanently-low limit behind.
+                active_limits = state.setdefault("active_limits", {})
                 global_limit = min(
-                    int(state.get("global_limit", requested_limit)), requested_limit
+                    [requested_limit] + [
+                        max(1, min(KICK_MAX_PER_WINDOW, int(value)))
+                        for value in active_limits.values()
+                    ]
                 )
-                state["global_limit"] = global_limit
                 strict_cap = global_limit - 1
 
                 # N=1 intentionally means zero sends, because count must stay < N.
@@ -738,7 +741,8 @@ def _ensure_shared_kick_queue(ws):
     wsid = id(ws)
     queue = WS_KICK_QUEUES.get(wsid)
     if queue is None:
-        queue = asyncio.Queue()
+        # Bounded FIFO applies backpressure when the upstream WS falls behind.
+        queue = asyncio.Queue(maxsize=256)
         WS_KICK_QUEUES[wsid] = queue
         WS_KICK_ENQUEUE_LOCKS[wsid] = asyncio.Lock()
         WS_KICK_WRITERS[wsid] = asyncio.create_task(
@@ -1323,22 +1327,28 @@ def _launch_kick_job(session_id, data):
         active_ids = list(ACTIVE_KICK_TASKS.get(job_key, [])) if isinstance(ACTIVE_KICK_TASKS.get(job_key), list) else []
         return {"ok":False,"error":"Masih ada job aktif untuk room ini","active":True,"jobIds":active_ids}, 409
 
-    # Register this job's limit synchronously before its worker is scheduled.
-    # If multiple rooms/jobs share a WS, the strictest requested textbox value
-    # is applied globally before any newly-enqueued target can be sent.
+    # Register this job's requested limit synchronously before scheduling.
+    # The effective per-WS limit is the minimum of jobs active on that WS.
+    job_id = uuid.uuid4().hex[:12]
     for _ws_name, ws in socket_entries:
         if ws is None or getattr(ws, "closed", False):
             continue
         wsid = id(ws)
-        rate_state = KICK_RATE_STATE.setdefault(wsid, {"timestamps": deque()})
-        prior_limit = int(rate_state.get("global_limit", kick_limit_per_ws))
-        rate_state["global_limit"] = min(prior_limit, kick_limit_per_ws)
+        rate_state = KICK_RATE_STATE.setdefault(
+            wsid, {"timestamps": deque(), "active_limits": {}}
+        )
+        rate_state.setdefault("active_limits", {})[job_id] = kick_limit_per_ws
 
-    job_id = uuid.uuid4().hex[:12]
     ACTIVE_KICK_TASKS[job_key] = [job_id]
     task = asyncio.create_task(_run_kick_job(job_id, session_id, room, list(targets), socket_entries, loops, kick_limit_per_ws, delay_socket, socket_apply_every, target_apply_every, delay_target, delay_socket_split, delay_target_split, split, split_timer_ms))
     ACTIVE_KICK_TASK_HANDLES.setdefault(job_key, {})[job_id] = task
     def _job_done(_task):
+        for _ws_name, ws in socket_entries:
+            if ws is None:
+                continue
+            rate_state = KICK_RATE_STATE.get(id(ws))
+            if rate_state is not None:
+                rate_state.setdefault("active_limits", {}).pop(job_id, None)
         current = ACTIVE_KICK_TASKS.get(job_key, [])
         if job_id in current:
             current.remove(job_id)
@@ -1421,7 +1431,7 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
             kick_payload_cache[cache_key] = serialized
         return serialized
 
-    # All KickAll jobs share one unbounded queue and one writer per upstream WS.
+    # All KickAll jobs share one bounded queue and one writer per upstream WS.
     # This prevents competing job-scoped writers from racing on the same socket.
     socket_queues = {}
     for ws_name, ws in socket_entries:

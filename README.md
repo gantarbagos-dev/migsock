@@ -38,14 +38,14 @@ Pemeriksaan instalasi:
 
 ## Pengaturan timeout KICK ALL
 
-- `KICK_SEND_TIMEOUT` — batas waktu untuk memperoleh lock pengiriman WebSocket. Timeout ini tidak membatalkan frame yang sudah mulai ditulis, agar pembatalan di tengah frame tidak merusak koneksi. Default `5.0` detik; nilai yang diterima `0.1`–`30` detik.
+- `KICK_SEND_TIMEOUT` — batas waktu untuk memperoleh lock pengiriman WebSocket. Timeout ini tidak membatalkan frame yang sudah mulai ditulis, agar pembatalan di tengah frame tidak merusak koneksi. Default `0.1` detik (100 ms); nilai yang diterima `0.1`–`30` detik.
 - Timeout ini **bukan** waktu tunggu konfirmasi target benar-benar keluar dari room. Konfirmasi tetap bergantung pada event upstream (`room.participant.kicked` / event sejenis), dan controller saat ini tidak menunggu event tersebut per target.
 - Batas rate tetap `200` percobaan per WebSocket dalam jendela `500` ms, kecuali nilai per job lebih rendah.
 
 Contoh override saat menjalankan:
 
 ```bash
-KICK_SEND_TIMEOUT=8 ./start.sh
+KICK_SEND_TIMEOUT=0.1 ./start.sh
 ```
 
 ## Timer Auto KICK ALL dari Developer MIG33 API
