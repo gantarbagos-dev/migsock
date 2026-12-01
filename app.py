@@ -1364,7 +1364,7 @@ def _launch_kick_job(session_id, data):
             if not ACTIVE_KICK_JOBS[job_key]:
                 ACTIVE_KICK_JOBS.pop(job_key, None)
     task.add_done_callback(_job_done)
-    return {"ok":True,"accepted":True,"jobId":job_id,"websockets":len(socket_entries),"targets":len(targets),"loop":loops,"kickLimitPerWs":kick_limit_per_ws,"delaySocket":delay_socket,"socketApplyEvery":socket_apply_every,"targetApplyEvery":target_apply_every,"delayTarget":delay_target,"delaySocketSplit":delay_socket_split,"delayTargetSplit":delay_target_split,"targetOrder":target_order,"split":split,"splitTimerMs":split_timer_ms,"dispatch":"independent-per-websocket-controller","transport":"shared-per-websocket-queue-writer"}, 202
+    return {"ok":True,"accepted":True,"jobId":job_id,"websockets":len(socket_entries),"targets":len(targets),"loop":loops,"kickLimitPerWs":kick_limit_per_ws,"delaySocket":delay_socket,"socketApplyEvery":socket_apply_every,"targetApplyEvery":target_apply_every,"delayTarget":delay_target,"delaySocketSplit":delay_socket_split,"delayTargetSplit":delay_target_split,"targetOrder":target_order,"split":split,"splitTimerMs":split_timer_ms,"dispatch":"independent-per-websocket-controller","transport":"per-websocket-worker-prep-shared-queue-single-writer"}, 202
 
 @require_auth
 async def kick_loop(request):
@@ -1431,6 +1431,63 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
             kick_payload_cache[cache_key] = serialized
         return serialized
 
+    # Per-WS preparation pool: workers validate/serialize target payloads in
+    # parallel, while the existing shared writer remains the only WS sender.
+    # This deliberately does not raise or bypass the per-WS rate limiter.
+    PREP_WORKERS_PER_WS = 4
+    PREP_QUEUE_MAXSIZE = 128
+    prepared_payloads_by_socket = {}
+    prepared_sockets = set()
+
+    async def prepare_targets_for_ws(ws):
+        wsid = id(ws)
+        if wsid in prepared_sockets:
+            return
+        prep_queue = asyncio.Queue(maxsize=PREP_QUEUE_MAXSIZE)
+        prepared = {}
+        worker_count = min(PREP_WORKERS_PER_WS, max(1, len(targets)))
+
+        async def prep_worker(worker_no):
+            while True:
+                target = await prep_queue.get()
+                try:
+                    if target is None:
+                        return
+                    target_text = str(target or '').strip()
+                    target_key = target_text.casefold()
+                    if not target_text or not target_key:
+                        continue
+                    try:
+                        prepared[target_key] = get_serialized_kick_payload(target_text)
+                    except Exception as exc:
+                        print(
+                            f"[KICK PREP ERROR] job={job_id} ws={wsid} "
+                            f"worker={worker_no} target={target_text!r}: {exc!r}",
+                            flush=True,
+                        )
+                finally:
+                    prep_queue.task_done()
+
+        workers = [
+            asyncio.create_task(prep_worker(i + 1), name=f"kick-prep-{job_id}-{wsid}-{i + 1}")
+            for i in range(worker_count)
+        ]
+        try:
+            for target in targets:
+                await prep_queue.put(target)
+            for _ in workers:
+                await prep_queue.put(None)
+            await prep_queue.join()
+            await asyncio.gather(*workers)
+            prepared_payloads_by_socket[wsid] = prepared
+            prepared_sockets.add(wsid)
+        except BaseException:
+            for worker in workers:
+                if not worker.done():
+                    worker.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
+            raise
+
     # All KickAll jobs share one bounded queue and one writer per upstream WS.
     # This prevents competing job-scoped writers from racing on the same socket.
     socket_queues = {}
@@ -1474,6 +1531,11 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
     async def send_direct(ws_name, ws, target, serialized_payload, is_replacement=False):
         target_key = str(target or "").strip().casefold()
         if not target_key or ws is None or ws.closed:
+            return False
+        # Only dispatch payloads prepared by this WS's worker pool. This keeps
+        # preparation separate from the single-sender transport stage.
+        serialized_payload = prepared_payloads_by_socket.get(id(ws), {}).get(target_key)
+        if serialized_payload is None:
             return False
         queue = socket_queues.get(id(ws))
         enqueue_lock = WS_KICK_ENQUEUE_LOCKS.get(id(ws))
@@ -1727,7 +1789,17 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
         return loop_no
 
     async def run_socket_group(phase_index, phase_group):
-        """Start independent controllers for each WS in this split group."""
+        """Prepare each WS independently, then start its single-sender controller."""
+        eligible_sockets = [
+            (name, ws) for name, ws in phase_group
+            if ws is not None and not ws.closed and id(ws) in socket_queues
+        ]
+        # Each WS gets its own bounded worker pool. The pool finishes before
+        # this phase dispatches any target; actual sends still use the one
+        # shared writer per WS and the existing rolling-window limiter.
+        await asyncio.gather(
+            *(prepare_targets_for_ws(ws) for _, ws in eligible_sockets)
+        )
         replacement_state["started_phases"].add(phase_index)
         if phase_index > 0:
             # Carry forward replacement work that arrived while this Split
@@ -1793,7 +1865,7 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
             "stopped": bool(replacement_state.get("stopped")),
             "loopsCompleted": max(socket_loop_counts.values(), default=0),
             "perSocketLoops": dict(socket_loop_counts),
-            "mode": "independent-per-websocket-loop-shared-queue-single-writer",
+            "mode": "per-websocket-worker-prep-independent-loop-shared-queue-single-writer",
         })
         job_key = (session_id, room_key)
         active_jobs = ACTIVE_KICK_JOBS.get(job_key, [])

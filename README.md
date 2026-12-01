@@ -56,3 +56,14 @@ KICK_SEND_TIMEOUT=0.1 ./start.sh
 - `countdownMs` yang dikirim antarmuka masih diterima demi kompatibilitas API lama, tetapi tidak digunakan sebagai timer pengganti.
 - Timestamp event Unix (detik/milidetik) atau ISO-8601 dengan zona waktu dipakai untuk mengurangi umur event sebelum membuat deadline monotonic backend.
 - Browser hanya menampilkan update countdown dari backend; event mentah dari upstream tidak lagi memulai timer lokal.
+
+
+### Multi-worker preparation + single sender per WebSocket
+
+Each WebSocket phase now prepares its target payloads through its own bounded
+worker pool (4 workers per WS, preparation queue capacity 128). Workers only
+validate/normalize target text and serialize the outbound payload; they do not
+write to the WebSocket. Once preparation is complete, the existing bounded
+per-WS FIFO queue (capacity 256) and exactly one shared writer perform all
+network sends. The existing per-WS rolling-window limiter remains authoritative
+and is not increased or bypassed by the worker pool.
