@@ -1526,9 +1526,17 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
 
     socket_apply_interval = min(10, max(1, int(socket_apply_every)))
 
-    # One session-wide lock prevents overlapping sends even if two room jobs
-    # are active at once. Replacement dispatches use this same lock.
+    # Serialize only queue admission, never wait here for the network write.
+    # The shared per-WebSocket writer still enforces FIFO and the global rate limit.
     sequential_send_lock = SESSION_KICK_SEND_LOCKS.setdefault(session_id, asyncio.Lock())
+    pending_send_futures = []
+
+    async def drain_pending_sends():
+        """Wait at phase boundaries, not after every individual enqueue."""
+        while pending_send_futures:
+            batch = list(pending_send_futures)
+            pending_send_futures.clear()
+            await asyncio.gather(*batch, return_exceptions=True)
 
     async def send_direct(ws_name, ws, target, serialized_payload, is_replacement=False):
         target_key = str(target or "").strip().casefold()
@@ -1565,7 +1573,10 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
                         await queue.put((room, target, kick_limit_per_ws,
                                          serialized_payload, result_future, job_id,
                                          replacement_state))
-                return await result_future
+                        # Track completion separately so the scheduler can enqueue
+                        # the next target/socket without waiting for this WS write.
+                        pending_send_futures.append(result_future)
+                return True  # accepted into the bounded queue; not a send-success claim
         except asyncio.CancelledError:
             if not result_future.done():
                 result_future.cancel()
@@ -1791,11 +1802,16 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
     try:
         await run_socket_group(0, phase_groups[0])
 
-        # Replacement sends are separate from the independent base controllers.
-        while replacement_state.get("replacement_tasks") and not replacement_state.get("stopped"):
-            pending = list(replacement_state["replacement_tasks"])
+        # Drain only after the scheduler has queued its work. This preserves
+        # completion/replacement accounting without serially waiting per send.
+        while not replacement_state.get("stopped"):
+            await drain_pending_sends()
+            pending = list(replacement_state.get("replacement_tasks", set()))
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
+                continue
+            if not pending_send_futures:
+                break
 
     finally:
         # Prevent late upstream events from scheduling replacements while the
@@ -1810,7 +1826,7 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
             "room": room,
             "stopped": was_stopped,
             "loopsCompleted": global_loops_completed,
-            "mode": "sequential-global-round-robin-target-socket-order-shared-queue-single-writer",
+            "mode": "queued-global-round-robin-target-socket-order-shared-queue-single-writer",
         })
         job_key = (session_id, room_key)
         active_jobs = ACTIVE_KICK_JOBS.get(job_key, [])
