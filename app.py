@@ -55,6 +55,29 @@ API_URL = "wss://developer.mig33.id/developer/ws"
 SUBPROTOCOL = "mig33.developer.ws.v1"
 PORT = int(os.environ.get("PORT", "3000"))
 
+# Shared Batch configuration constraints (kept in sync with public/index.html).
+BATCH_SIZE_OPTIONS = (1, 2, 5, 10)
+BATCH_SIZE_DEFAULT = 1
+DELAY_BATCH_DEFAULT_MS = 20
+DELAY_BATCH_MIN_MS = 0
+DELAY_BATCH_MAX_MS = 60000
+
+def _normalize_batch_size(value):
+    """Accept only the batch sizes exposed by the UI; default invalid values to 1."""
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return BATCH_SIZE_DEFAULT
+    return parsed if parsed in BATCH_SIZE_OPTIONS else BATCH_SIZE_DEFAULT
+
+def _normalize_delay_batch(value):
+    """Normalize delay to the same 0..60000 ms range used by the UI."""
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return DELAY_BATCH_DEFAULT_MS
+    return max(DELAY_BATCH_MIN_MS, min(DELAY_BATCH_MAX_MS, parsed))
+
 # Registry of upstream sockets currently used by the browser's WS1-WS10 slots.
 ACTIVE_UPSTREAM = {}
 # Per-login-session upstream registry. A browser session owns only its own WS1-WS10.
@@ -1151,8 +1174,9 @@ async def configure_auto_kick(request):
         limit = min(KICK_MAX_PER_WINDOW, max(1, int(data.get("kickLimitPerWs") or 200)))
         delay_socket = 0  # internal KickAll socket delay removed
         socket_apply_every = 1  # fixed cadence; Socket Apply control removed
-        target_apply_every = 1  # fixed cadence; Target Apply control removed
-        delay_batch = max(0, min(60000, int(data.get("delayBatch", data.get("delayTarget", 10)) or 0)))
+        target_apply_every = min(5, max(1, int(data.get("targetApplyEvery", 1) or 1)))
+        batch_size = _normalize_batch_size(data.get("batchSize", BATCH_SIZE_DEFAULT))
+        delay_batch = _normalize_delay_batch(data.get("delayBatch", data.get("delayTarget", DELAY_BATCH_DEFAULT_MS)))
         target_order = str(data.get("targetOrder", "ascending") or "ascending").strip().lower()
         _apply_target_order([], target_order)  # validate without changing stored source order
         if not room:
@@ -1160,7 +1184,7 @@ async def configure_auto_kick(request):
         if len(targets) > 500:
             raise ValueError("Maksimal 500 target")
         session_id = request.get("session_id")
-        AUTO_KICK_CONFIGS[session_id] = {"room":room, "targets":targets, "countdownMs":countdown_ms, "timerKickall":trigger_ms, "loop":loops, "kickLimitPerWs":limit, "delaySocket":delay_socket, "socketApplyEvery":socket_apply_every, "targetApplyEvery":target_apply_every, "delayBatch":delay_batch, "targetOrder":target_order}
+        AUTO_KICK_CONFIGS[session_id] = {"room":room, "targets":targets, "countdownMs":countdown_ms, "timerKickall":trigger_ms, "loop":loops, "kickLimitPerWs":limit, "delaySocket":delay_socket, "socketApplyEvery":socket_apply_every, "targetApplyEvery":target_apply_every, "batchSize":batch_size, "delayBatch":delay_batch, "targetOrder":target_order}
         return json_response({"ok":True,"configured":True,"room":room,"targets":len(targets),"countdownMs":countdown_ms,"timerKickall":trigger_ms})
     except Exception as exc:
         return json_response({"ok":False,"error":str(exc)}, status=400)
@@ -1281,8 +1305,9 @@ def _launch_kick_job(session_id, data):
         kick_limit_per_ws = min(KICK_MAX_PER_WINDOW, max(1, int(data.get("kickLimitPerWs") or 200)))
         delay_socket = 0  # internal KickAll socket delay removed; ignore legacy delaySocket input
         socket_apply_every = 1  # fixed cadence; ignore legacy Socket Apply input
-        target_apply_every = 1  # fixed cadence; ignore legacy Target Apply input
-        delay_batch = max(0, min(60000, int(data.get("delayBatch", data.get("delayTarget", 10)) or 0)))
+        target_apply_every = min(5, max(1, int(data.get("targetApplyEvery", 1) or 1)))
+        batch_size = _normalize_batch_size(data.get("batchSize", BATCH_SIZE_DEFAULT))
+        delay_batch = _normalize_delay_batch(data.get("delayBatch", data.get("delayTarget", DELAY_BATCH_DEFAULT_MS)))
         target_order = str(data.get("targetOrder", "ascending") or "ascending").strip().lower()
     except Exception:
         return {"ok":False,"error":"Parameter kick tidak valid"}, 400
@@ -1319,7 +1344,7 @@ def _launch_kick_job(session_id, data):
         rate_state.setdefault("active_limits", {})[job_id] = kick_limit_per_ws
 
     ACTIVE_KICK_TASKS[job_key] = [job_id]
-    task = asyncio.create_task(_run_kick_job(job_id, session_id, room, list(targets), socket_entries, loops, kick_limit_per_ws, delay_socket, socket_apply_every, target_apply_every, delay_batch))
+    task = asyncio.create_task(_run_kick_job(job_id, session_id, room, list(targets), socket_entries, loops, kick_limit_per_ws, delay_socket, socket_apply_every, target_apply_every, batch_size, delay_batch))
     ACTIVE_KICK_TASK_HANDLES.setdefault(job_key, {})[job_id] = task
     def _job_done(_task):
         for _ws_name, ws in socket_entries:
@@ -1343,7 +1368,7 @@ def _launch_kick_job(session_id, data):
             if not ACTIVE_KICK_JOBS[job_key]:
                 ACTIVE_KICK_JOBS.pop(job_key, None)
     task.add_done_callback(_job_done)
-    return {"ok":True,"accepted":True,"jobId":job_id,"websockets":len(socket_entries),"targets":len(targets),"loop":loops,"kickLimitPerWs":kick_limit_per_ws,"delaySocket":delay_socket,"socketApplyEvery":socket_apply_every,"targetApplyEvery":target_apply_every,"delayBatch":delay_batch,"targetOrder":target_order,"dispatch":"global-loop-controller","transport":"session-sequential-send-lock-shared-queue-single-writer"}, 202
+    return {"ok":True,"accepted":True,"jobId":job_id,"websockets":len(socket_entries),"targets":len(targets),"loop":loops,"kickLimitPerWs":kick_limit_per_ws,"delaySocket":delay_socket,"socketApplyEvery":socket_apply_every,"targetApplyEvery":target_apply_every,"batchSize":batch_size,"delayBatch":delay_batch,"targetOrder":target_order,"dispatch":"global-loop-controller","transport":"session-sequential-send-lock-shared-queue-single-writer"}, 202
 
 @require_auth
 async def kick_loop(request):
@@ -1367,14 +1392,14 @@ async def kick_status(request):
                 active_jobs.append({"jobId": job_id, "room": room_key})
     return json_response({"ok": True, "running": bool(active_jobs), "jobs": active_jobs})
 
-async def _run_kick_job(job_id, session_id, room, targets, socket_entries, loops, kick_limit_per_ws, delay_socket, socket_apply_every, target_apply_every, delay_batch):
+async def _run_kick_job(job_id, session_id, room, targets, socket_entries, loops, kick_limit_per_ws, delay_socket, socket_apply_every, target_apply_every, batch_size, delay_batch):
     # Keep worker failures observable by the frontend instead of leaving a
     # permanent RUNNING state. Cancellation is intentionally silent because
     # LOGOUT/RESET explicitly cancels the worker.
     try:
         return await _run_kick_job_impl(
             job_id, session_id, room, targets, socket_entries, loops,
-            kick_limit_per_ws, delay_socket, socket_apply_every, target_apply_every, delay_batch
+            kick_limit_per_ws, delay_socket, socket_apply_every, target_apply_every, batch_size, delay_batch
         )
     except asyncio.CancelledError:
         raise
@@ -1382,7 +1407,7 @@ async def _run_kick_job(job_id, session_id, room, targets, socket_entries, loops
         print(f"[KICK JOB ERROR] job={job_id} session={session_id[:8]} room={room!r}: {exc!r}", flush=True)
         raise
 
-async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, loops, kick_limit_per_ws, delay_socket, socket_apply_every, target_apply_every, delay_batch):
+async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, loops, kick_limit_per_ws, delay_socket, socket_apply_every, target_apply_every, batch_size, delay_batch):
     """Run a global sequential schedule across the session WebSockets.
 
     Each target is processed across the selected sockets one at a time. Socket
@@ -1635,7 +1660,8 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
     ACTIVE_KICK_JOBS.setdefault((session_id, room_key), []).append(replacement_state)
 
     loops_completed = 0
-    batch_size = 1  # User-selected behavior: exactly one target per batch.
+    batch_size = _normalize_batch_size(batch_size)
+    target_apply_interval = min(5, max(1, int(target_apply_every)))
     target_tasks = set()
 
     def _release_target_task(task):
@@ -1748,10 +1774,13 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
                             and not replacement_state.get("stopped")):
                         await asyncio.sleep(socket_delay_ms / 1000.0)
 
-                # One target is one batch; Delay Batch starts after all WS finish that target.
+                # Delay Batch follows the configured target cadence after all WS finish.
                 has_more_targets = target_index + 1 < len(targets) or loop_no < loops
-                if (batch_size > 0
-                        and (target_index + 1) % batch_size == 0
+                completed_targets = target_index + 1
+                completed_batches = completed_targets // batch_size
+                at_batch_boundary = completed_targets % batch_size == 0
+                if (at_batch_boundary
+                        and completed_batches % target_apply_interval == 0
                         and has_more_targets and target_delay_ms
                         and not replacement_state.get("stopped")):
                     await asyncio.sleep(target_delay_ms / 1000.0)
