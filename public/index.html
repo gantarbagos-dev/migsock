@@ -835,7 +835,7 @@ document.addEventListener('DOMContentLoaded',()=>{
       <div class="field"><label for="kickLimitPerWs">KICK LIMIT</label><input id="kickLimitPerWs" type="number" min="1" max="200" value="200"></div>
     </div>
     <div class="duel-settings-row">
-      <div class="field"><label for="delayBatch">Delay Batch (ms)</label><input id="delayBatch" type="number" min="0" value="20"></div>
+      <div class="field"><label for="delayBatch">Delay Batch (ms)</label><input id="delayBatch" type="number" min="0" max="60000" step="1" value="20"></div>
       <div class="loop-target-pair">
         <div class="field" id="loopKickField"><label for="loopKick">Loop</label><input id="loopKick" type="number" min="1" max="200" value="65"></div>
         <div class="field" id="targetOrderField"><label for="targetOrder">Target Order</label><select id="targetOrder">
@@ -844,6 +844,10 @@ document.addEventListener('DOMContentLoaded',()=>{
           <option value="random">Random</option>
         </select></div>
       </div>
+    </div>
+    <div class="batch-settings-row" style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px">
+      <div class="field"><label for="targetBatchSize">Target/Batch</label><select id="targetBatchSize"><option value="1" selected>1</option><option value="2">2</option><option value="5">5</option><option value="10">10</option></select></div>
+      <div class="field"><label for="delayBatchApplyEvery">Delay Batch Apply</label><select id="delayBatchApplyEvery"><option value="1" selected>Every 1</option><option value="2">Every 2</option><option value="3">Every 3</option><option value="4">Every 4</option><option value="5">Every 5</option></select></div>
     </div>
 </div>
     <div class="kick-mode-layout kick-layout-option-b">
@@ -1234,6 +1238,10 @@ function resetCountdownTimer(){
   stopCountdown(true);
   log(0,'Tampilan countdown direset; menunggu timer resmi dari API MIG33');
 }
+// Batch validation mirrors app.py: BATCH_SIZE_OPTIONS=(1,2,5,10), delay=0..60000 ms, default delay=20 ms.
+const BATCH_SIZE_OPTIONS=[1,2,5,10];
+function normalizeBatchSize(value){const n=Number(value);return BATCH_SIZE_OPTIONS.includes(n)?n:1;}
+function normalizeDelayBatch(value){const n=Number(value);return Number.isFinite(n)?Math.min(60000,Math.max(0,Math.trunc(n))):20;}
 // Countdown is received from the backend only; no browser-side fallback timer.
 let autoConfigSyncBusy=false;
 let lastBackendAutoConfigPayload="";
@@ -1243,7 +1251,7 @@ async function syncBackendAutoConfig(force=false){
   autoConfigSyncBusy=true;
   try{
     const targets=getTargetNames();
-    const cfg={room:getRoom(),targets,countdownMs:COUNTDOWN_DEFAULT,timerKickall:Math.max(0,Number(document.getElementById('timerKickall')?.value)||0),loop:Math.min(200,Math.max(1,Number(document.getElementById('loopKick')?.value)||1)),socketApplyEvery:Math.min(10,Math.max(1,Number(document.getElementById('delaySocketApplyEvery')?.value)||1)),targetApplyEvery:Math.min(10,Math.max(1,Number(document.getElementById('delayBatchApplyEvery')?.value)||1)),delaySocket:Math.max(0,Number(document.getElementById('delaySocket')?.value)||0),delayBatch:Math.max(0,Number(document.getElementById('delayBatch')?.value)||0),targetOrder:document.getElementById('targetOrder')?.value||'ascending',kickLimitPerWs:Math.min(200,Math.max(1,Number(document.getElementById('kickLimitPerWs')?.value)||200))};
+    const cfg={room:getRoom(),targets,countdownMs:COUNTDOWN_DEFAULT,timerKickall:Math.max(0,Number(document.getElementById('timerKickall')?.value)||0),loop:Math.min(200,Math.max(1,Number(document.getElementById('loopKick')?.value)||1)),socketApplyEvery:Math.min(10,Math.max(1,Number(document.getElementById('delaySocketApplyEvery')?.value)||1)),targetApplyEvery:Math.min(5,Math.max(1,Number(document.getElementById('delayBatchApplyEvery')?.value)||1)),batchSize:normalizeBatchSize(document.getElementById('targetBatchSize')?.value),delaySocket:Math.max(0,Number(document.getElementById('delaySocket')?.value)||0),delayBatch:normalizeDelayBatch(document.getElementById('delayBatch')?.value),targetOrder:document.getElementById('targetOrder')?.value||'ascending',kickLimitPerWs:Math.min(200,Math.max(1,Number(document.getElementById('kickLimitPerWs')?.value)||200))};
     const payload=JSON.stringify(cfg);
     const now=Date.now();
     // Skip unchanged config posts during the 500ms watcher. A periodic refresh
@@ -1721,9 +1729,10 @@ async function kickAll(){
   if(!targets.length){log(0,'KICKALL ERROR: TARGET wajib diisi');return;}
   const loop=Math.min(200,Math.max(1,Number(document.getElementById('loopKick').value)||1));
   const socketApplyEvery=1;
-  const targetApplyEvery=1;
-  const cfg={room,targets,loop,socketApplyEvery,targetApplyEvery,delaySocket:0,delayBatch:Math.max(0,Number(document.getElementById('delayBatch').value)||0),targetOrder:document.getElementById('targetOrder').value||'ascending',kickLimitPerWs:Math.min(200,Math.max(1,Number(document.getElementById('kickLimitPerWs').value)||200)),};
-  log(0,`KICKALL mulai: ${targets.length} target | Batch=1 target | fixed socket safety spacing | Loop=${cfg.loop} | delayBatch=${cfg.delayBatch}ms | textbox=${cfg.kickLimitPerWs}; batas efektif maksimal ${Math.max(0,cfg.kickLimitPerWs-1)}/500ms/WS`);
+  const targetApplyEvery=Math.min(5,Math.max(1,Number(document.getElementById('delayBatchApplyEvery').value)||1));
+  const batchSize=normalizeBatchSize(document.getElementById('targetBatchSize').value);
+  const cfg={room,targets,loop,socketApplyEvery,targetApplyEvery,batchSize,delaySocket:0,delayBatch:normalizeDelayBatch(document.getElementById('delayBatch').value),targetOrder:document.getElementById('targetOrder').value||'ascending',kickLimitPerWs:Math.min(200,Math.max(1,Number(document.getElementById('kickLimitPerWs').value)||200)),};
+  log(0,`KICKALL mulai: ${targets.length} target | Batch=${batchSize} target | delay apply Every ${targetApplyEvery} | fixed socket safety spacing | Loop=${cfg.loop} | delayBatch=${cfg.delayBatch}ms | textbox=${cfg.kickLimitPerWs}; batas efektif maksimal ${Math.max(0,cfg.kickLimitPerWs-1)}/500ms/WS`);
   await syncBackendAutoConfig(true);
   const resetGeneration=troopResetGeneration;
   // Set the UI state before awaiting the HTTP response. A very short job can
@@ -2191,8 +2200,9 @@ function collectKickSet(){
     version:2,
     delaySocket:0,
     socketApplyEvery:1,
-    targetApplyEvery:1,
-    delayBatch:Number(document.getElementById("delayBatch").value)||0,
+    targetApplyEvery:Number(document.getElementById("delayBatchApplyEvery").value)||1,
+    batchSize:normalizeBatchSize(document.getElementById("targetBatchSize").value),
+    delayBatch:normalizeDelayBatch(document.getElementById("delayBatch").value),
     targetOrder:document.getElementById("targetOrder").value||"ascending",
     kickLimitPerWs:Number(document.getElementById("kickLimitPerWs").value)||200,
     loopKick:Number(document.getElementById("loopKick").value)||1,
@@ -2200,7 +2210,9 @@ function collectKickSet(){
   };
 }
 function applyKickSet(cfg){
-  document.getElementById("delayBatch").value=String(cfg.delayBatch??cfg.delayTarget??20);
+  document.getElementById("targetBatchSize").value=String(normalizeBatchSize(cfg.batchSize??1));
+  document.getElementById("delayBatchApplyEvery").value=String(Math.min(5,Math.max(1,Number(cfg.targetApplyEvery??1)||1)));
+  document.getElementById("delayBatch").value=String(normalizeDelayBatch(cfg.delayBatch??cfg.delayTarget??20));
   document.getElementById("targetOrder").value=["ascending","descending","random"].includes(cfg.targetOrder)?cfg.targetOrder:"ascending";
   document.getElementById("kickLimitPerWs").value=String(Math.min(200,Math.max(1,Number(cfg.kickLimitPerWs??200)||200)));
   document.getElementById("loopKick").value=String(cfg.loopKick??65);
@@ -2675,9 +2687,79 @@ setInterval(syncBackendAutoConfig,500);
 }
 
 </style>
+
+<style id="uniform-kick-settings-layout">
+/* Compact, consistent two-column settings grid */
+#panelDuel .room-timer-row,
+#panelDuel .duel-settings-row,
+#panelDuel .batch-settings-row{
+  display:grid!important;
+  grid-template-columns:repeat(2,minmax(0,1fr))!important;
+  gap:10px!important;
+  align-items:stretch!important;
+  margin-top:10px!important;
+}
+#panelDuel .duel-settings-row .loop-target-pair{
+  display:contents!important;
+}
+#panelDuel .room-timer-row .field,
+#panelDuel .duel-settings-row .field,
+#panelDuel .batch-settings-row .field{
+  display:flex!important;
+  flex-direction:column!important;
+  min-width:0!important;
+  width:100%!important;
+  gap:6px!important;
+}
+#panelDuel .room-timer-row label,
+#panelDuel .duel-settings-row label,
+#panelDuel .batch-settings-row label{
+  display:block!important;
+  min-height:1.35em!important;
+  margin:0!important;
+  line-height:1.25!important;
+  white-space:normal!important;
+}
+#panelDuel .room-timer-row input,
+#panelDuel .duel-settings-row input,
+#panelDuel .duel-settings-row select,
+#panelDuel .batch-settings-row select{
+  width:100%!important;
+  min-width:0!important;
+  max-width:100%!important;
+  height:46px!important;
+  min-height:46px!important;
+  box-sizing:border-box!important;
+  margin:0!important;
+}
+@media(max-width:600px){
+  #panelDuel .room-timer-row,
+  #panelDuel .duel-settings-row,
+  #panelDuel .batch-settings-row{
+    grid-template-columns:repeat(2,minmax(0,1fr))!important;
+    gap:8px!important;
+    margin-top:8px!important;
+  }
+  #panelDuel .room-timer-row input,
+  #panelDuel .duel-settings-row input,
+  #panelDuel .duel-settings-row select,
+  #panelDuel .batch-settings-row select{
+    height:42px!important;
+    min-height:42px!important;
+  }
+}
+@media(max-width:350px){
+  #panelDuel .room-timer-row,
+  #panelDuel .duel-settings-row,
+  #panelDuel .batch-settings-row{gap:6px!important}
+  #panelDuel .room-timer-row label,
+  #panelDuel .duel-settings-row label,
+  #panelDuel .batch-settings-row label{font-size:10px!important}
+}
+</style>
 </body>
 </html>
 
 
 
-<style id="removed-socket-delay-controls">#delaySocket,#delaySocketApplyEvery,#delayBatchApplyEvery{display:none!important}</style>
+<style id="removed-socket-delay-controls">#delaySocket,#delaySocketApplyEvery{display:none!important}</style>
