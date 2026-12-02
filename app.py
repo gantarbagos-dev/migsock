@@ -1343,7 +1343,7 @@ def _launch_kick_job(session_id, data):
             if not ACTIVE_KICK_JOBS[job_key]:
                 ACTIVE_KICK_JOBS.pop(job_key, None)
     task.add_done_callback(_job_done)
-    return {"ok":True,"accepted":True,"jobId":job_id,"websockets":len(socket_entries),"targets":len(targets),"loop":loops,"kickLimitPerWs":kick_limit_per_ws,"delaySocket":delay_socket,"socketApplyEvery":socket_apply_every,"targetApplyEvery":target_apply_every,"delayBatch":delay_batch,"targetOrder":target_order,"dispatch":"parallel-per-ws-target-shards","transport":"independent-per-ws-writers-rate-limited"}, 202
+    return {"ok":True,"accepted":True,"jobId":job_id,"websockets":len(socket_entries),"targets":len(targets),"loop":loops,"kickLimitPerWs":kick_limit_per_ws,"delaySocket":delay_socket,"socketApplyEvery":socket_apply_every,"targetApplyEvery":target_apply_every,"delayBatch":delay_batch,"targetOrder":target_order,"dispatch":"global-loop-controller","transport":"session-sequential-send-lock-shared-queue-single-writer"}, 202
 
 @require_auth
 async def kick_loop(request):
@@ -1501,9 +1501,10 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
 
     socket_apply_interval = min(10, max(1, int(socket_apply_every)))
 
-    # Each upstream WS has its own shared writer and send/rate locks. Do not
-    # hold a session-wide lock while awaiting a result: that would make one
-    # slow WS block every other WS in this session.
+    # One session-wide lock prevents overlapping sends even if two room jobs
+    # are active at once. Replacement dispatches use this same lock.
+    sequential_send_lock = SESSION_KICK_SEND_LOCKS.setdefault(session_id, asyncio.Lock())
+
     async def send_direct(ws_name, ws, target, serialized_payload, is_replacement=False):
         target_key = str(target or "").strip().casefold()
         if not target_key or ws is None or ws.closed:
@@ -1519,27 +1520,27 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
         loop = asyncio.get_running_loop()
         result_future = loop.create_future()
         try:
-            ws_key = str(ws_name).strip().casefold()
-            async with replacement_state["lock"]:
-                async with enqueue_lock:
-                    socket_kicked = replacement_state.get("kicked_by_socket", {}).get(ws_key, set())
-                    if replacement_state.get("stopped") or target_key in socket_kicked:
-                        return False
-                    base_set = replacement_state["base_enqueued_by_socket"].setdefault(ws_key, set())
-                    replacement_set = replacement_state["replacement_enqueued_by_socket"].setdefault(ws_key, set())
-                    if is_replacement:
-                        if target_key in base_set or target_key in replacement_set:
+            async with sequential_send_lock:
+                ws_key = str(ws_name).strip().casefold()
+                async with replacement_state["lock"]:
+                    async with enqueue_lock:
+                        socket_kicked = replacement_state.get("kicked_by_socket", {}).get(ws_key, set())
+                        if replacement_state.get("stopped") or target_key in socket_kicked:
                             return False
-                        replacement_set.add(target_key)
-                    else:
-                        if target_key in replacement_state["claimed"]:
-                            return False
-                        base_set.add(target_key)
-                    await queue.put((room, target, kick_limit_per_ws,
-                                     serialized_payload, result_future, job_id,
-                                     replacement_state))
-            # Wait only for this WS's writer; other WS workers continue.
-            return await result_future
+                        base_set = replacement_state["base_enqueued_by_socket"].setdefault(ws_key, set())
+                        replacement_set = replacement_state["replacement_enqueued_by_socket"].setdefault(ws_key, set())
+                        if is_replacement:
+                            if target_key in base_set or target_key in replacement_set:
+                                return False
+                            replacement_set.add(target_key)
+                        else:
+                            if target_key in replacement_state["claimed"]:
+                                return False
+                            base_set.add(target_key)
+                        await queue.put((room, target, kick_limit_per_ws,
+                                         serialized_payload, result_future, job_id,
+                                         replacement_state))
+                return await result_future
         except asyncio.CancelledError:
             if not result_future.done():
                 result_future.cancel()
@@ -1658,11 +1659,11 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
     global_loops_completed = 0
 
     async def run_socket_group(phase_index, phase_group):
-        """Run independent WS workers over disjoint target shards.
+        """Run one global loop over all WS in this phase, not one loop per WS.
 
-        Targets are assigned round-robin once, then each WS processes only its
-        own shard. A worker awaits its own socket's writer but never waits for
-        another WS worker to finish a target or a loop.
+        For each global target position, the scheduler dispatches that target
+        to every socket shard and waits for the shard before moving on. Target
+        Apply is therefore counted once globally, not separately by each WS.
         """
         nonlocal global_loops_completed
         eligible_sockets = [
@@ -1672,11 +1673,15 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
         if not eligible_sockets:
             return 0
 
+        # Preparation may run concurrently; actual transport is strictly
+        # sequential across all sockets for this job.
         await asyncio.gather(
             *(prepare_targets_for_ws(ws) for _, ws in eligible_sockets)
         )
         replacement_state["started_phases"].add(phase_index)
         if phase_index > 0:
+            # Carry forward replacements received while this Split phase was
+            # waiting behind its timer.
             for replacement_key in list(replacement_state["claimed"]):
                 if replacement_state.get("stopped"):
                     break
@@ -1687,61 +1692,72 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
                 if replacement is not None:
                     await _dispatch_replacement_to_phase(replacement, phase_index)
 
-        shards = {id(ws): [] for _name, ws in eligible_sockets}
-        for index, target in enumerate(targets):
-            name, ws = eligible_sockets[index % len(eligible_sockets)]
-            shards[id(ws)].append(target)
+        socket_delay_ms = delay_socket
+        target_delay_ms = delay_batch
+        active_sockets = [
+            (name, ws) for name, ws in eligible_sockets
+            if ws is not None and not ws.closed
+        ]
+        last_loop = 0
+        rotation_offset = 0
 
-        socket_delay_ms = max(0, int(delay_socket or 0))
-        target_delay_ms = max(0, int(delay_batch or 0))
-        socket_interval = min(10, max(1, int(socket_apply_every or 1)))
-        target_interval = min(10, max(1, int(target_apply_every or 1)))
-
-        async def run_one_ws(name, ws, assigned_targets):
-            completed = 0
-            if not assigned_targets:
-                return completed
-            for loop_no in range(1, loops + 1):
-                if replacement_state.get("stopped") or ws.closed:
+        # One global loop counter is shared by the entire WS group. The first
+        # socket rotates once per target, so a fixed list order cannot keep
+        # giving WS1 the first dispatch. Closed sockets are filtered before
+        # each target and the rotation remains stable across global loops.
+        for loop_no in range(1, loops + 1):
+            if replacement_state.get("stopped"):
+                break
+            last_loop = loop_no
+            for target_index, target in enumerate(targets):
+                if replacement_state.get("stopped"):
                     break
-                for target_index, target in enumerate(assigned_targets, start=1):
-                    if replacement_state.get("stopped") or ws.closed:
+                current_sockets = [
+                    (name, ws) for name, ws in active_sockets
+                    if ws is not None and not ws.closed
+                ]
+                if not current_sockets:
+                    break
+                start_at = rotation_offset % len(current_sockets)
+                ordered_sockets = (
+                    current_sockets[start_at:] + current_sockets[:start_at]
+                )
+                rotation_offset = (start_at + 1) % len(current_sockets)
+
+                # Strict sequential dispatch, but the first WS rotates for
+                # every target. Socket Apply still controls pause intervals.
+                for socket_index, (name, ws) in enumerate(ordered_sockets, start=1):
+                    if replacement_state.get("stopped"):
                         break
+                    if ws is None or ws.closed:
+                        continue
                     try:
-                        await send_direct(
-                            name, ws, target,
-                            get_serialized_kick_payload(target),
-                        )
+                        await send_direct(name, ws, target, get_serialized_kick_payload(target))
                     except Exception as exc:
                         print(
-                            f"[KICK PARALLEL SEND ERROR] job={job_id} "
+                            f"[KICK SEQUENTIAL SEND ERROR] job={job_id} "
                             f"phase={phase_index} socket={name!r} target={target!r}: {exc!r}",
                             flush=True,
                         )
-                    completed += 1
-                    has_more = (target_index < len(assigned_targets) or loop_no < loops)
-                    if (has_more and socket_delay_ms
-                            and completed % socket_interval == 0
+                    has_next_socket = any(
+                        next_ws is not None and not next_ws.closed
+                        for _, next_ws in ordered_sockets[socket_index:]
+                    )
+                    if (has_next_socket and socket_delay_ms
+                            and socket_index % socket_apply_interval == 0
                             and not replacement_state.get("stopped")):
                         await asyncio.sleep(socket_delay_ms / 1000.0)
-                    if (has_more and target_delay_ms
-                            and target_index % target_interval == 0
-                            and not replacement_state.get("stopped")):
-                        await asyncio.sleep(target_delay_ms / 1000.0)
-            return completed
 
-        results = await asyncio.gather(*(
-            run_one_ws(name, ws, shards[id(ws)])
-            for name, ws in eligible_sockets
-        ), return_exceptions=True)
-        for (name, _ws), result in zip(eligible_sockets, results):
-            if isinstance(result, BaseException):
-                print(
-                    f"[KICK WS WORKER ERROR] job={job_id} phase={phase_index} "
-                    f"socket={name!r}: {result!r}", flush=True,
-                )
-        global_loops_completed = max(global_loops_completed, loops)
-        return loops
+                # One target is one batch; Delay Batch starts after all WS finish that target.
+                has_more_targets = target_index + 1 < len(targets) or loop_no < loops
+                if (batch_size > 0
+                        and (target_index + 1) % batch_size == 0
+                        and has_more_targets and target_delay_ms
+                        and not replacement_state.get("stopped")):
+                    await asyncio.sleep(target_delay_ms / 1000.0)
+
+            global_loops_completed = max(global_loops_completed, loop_no)
+        return last_loop
 
     try:
         await run_socket_group(0, phase_groups[0])
@@ -1765,7 +1781,7 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
             "room": room,
             "stopped": was_stopped,
             "loopsCompleted": global_loops_completed,
-            "mode": "parallel-per-ws-target-shards-independent-writers-rate-limited",
+            "mode": "sequential-global-round-robin-target-socket-order-shared-queue-single-writer",
         })
         job_key = (session_id, room_key)
         active_jobs = ACTIVE_KICK_JOBS.get(job_key, [])
