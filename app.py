@@ -65,6 +65,9 @@ WS_ROLE = {}
 KICK_RATE_LOCKS = {}
 KICK_RATE_STATE = {}
 UPSTREAM_SEND_LOCKS = {}
+# One sequential scheduler lock per authenticated panel session.
+# This also serializes jobs running in different rooms within the same session.
+SESSION_KICK_SEND_LOCKS = {}
 # One shared bounded FIFO queue/writer per upstream WebSocket, across jobs.
 WS_KICK_QUEUES = {}
 WS_KICK_WRITERS = {}
@@ -1364,7 +1367,7 @@ def _launch_kick_job(session_id, data):
             if not ACTIVE_KICK_JOBS[job_key]:
                 ACTIVE_KICK_JOBS.pop(job_key, None)
     task.add_done_callback(_job_done)
-    return {"ok":True,"accepted":True,"jobId":job_id,"websockets":len(socket_entries),"targets":len(targets),"loop":loops,"kickLimitPerWs":kick_limit_per_ws,"delaySocket":delay_socket,"socketApplyEvery":socket_apply_every,"targetApplyEvery":target_apply_every,"delayTarget":delay_target,"delaySocketSplit":delay_socket_split,"delayTargetSplit":delay_target_split,"targetOrder":target_order,"split":split,"splitTimerMs":split_timer_ms,"dispatch":"global-loop-controller","transport":"per-websocket-worker-prep-shared-queue-single-writer"}, 202
+    return {"ok":True,"accepted":True,"jobId":job_id,"websockets":len(socket_entries),"targets":len(targets),"loop":loops,"kickLimitPerWs":kick_limit_per_ws,"delaySocket":delay_socket,"socketApplyEvery":socket_apply_every,"targetApplyEvery":target_apply_every,"delayTarget":delay_target,"delaySocketSplit":delay_socket_split,"delayTargetSplit":delay_target_split,"targetOrder":target_order,"split":split,"splitTimerMs":split_timer_ms,"dispatch":"global-loop-controller","transport":"session-sequential-send-lock-shared-queue-single-writer"}, 202
 
 @require_auth
 async def kick_loop(request):
@@ -1404,12 +1407,12 @@ async def _run_kick_job(job_id, session_id, room, targets, socket_entries, loops
         raise
 
 async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, loops, kick_limit_per_ws, delay_socket, socket_apply_every, target_apply_every, delay_target, delay_socket_split=None, delay_target_split=None, split=False, split_timer_ms=3000):
-    """Run paced WS shards and per-WS target batches.
+    """Run a global sequential schedule across the session WebSockets.
 
-    Split phases retain their timer behavior. Within each phase, Socket Apply
-    starts bounded WS shards sequentially with a delay between shards; each WS
-    independently applies Target Apply delays between target batches. A shared
-    writer and the existing per-WS rate limiter remain in place.
+    Each target is processed across the selected sockets one at a time. Socket
+    Apply controls the socket-delay cadence; Target Apply controls the global
+    target-batch delay. Split phases retain their configured timer and delays.
+    Shared per-socket writers and the existing rate limiter remain in place.
     """
     delay_socket_split = delay_socket if delay_socket_split is None else max(0, int(delay_socket_split))
     delay_target_split = delay_target if delay_target_split is None else max(0, int(delay_target_split))
@@ -1528,12 +1531,15 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
 
     socket_apply_interval = min(10, max(1, int(socket_apply_every)))
 
+    # One session-wide lock prevents overlapping sends even if two room jobs
+    # are active at once. Replacement dispatches use this same lock.
+    sequential_send_lock = SESSION_KICK_SEND_LOCKS.setdefault(session_id, asyncio.Lock())
+
     async def send_direct(ws_name, ws, target, serialized_payload, is_replacement=False):
         target_key = str(target or "").strip().casefold()
         if not target_key or ws is None or ws.closed:
             return False
-        # Only dispatch payloads prepared by this WS's worker pool. This keeps
-        # preparation separate from the single-sender transport stage.
+        # Payload preparation may remain concurrent; network sends are serialized.
         serialized_payload = prepared_payloads_by_socket.get(id(ws), {}).get(target_key)
         if serialized_payload is None:
             return False
@@ -1544,33 +1550,27 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
         loop = asyncio.get_running_loop()
         result_future = loop.create_future()
         try:
-            # Serialize reservation + enqueue. A base target and its replacement
-            # cannot both be accepted by the same WS, even if their controllers
-            # wake up at nearly the same time.
-            ws_key = str(ws_name).strip().casefold()
-            async with replacement_state["lock"]:
-                async with enqueue_lock:
-                    socket_kicked = replacement_state.get("kicked_by_socket", {}).get(
-                        ws_key, set()
-                    )
-                    if replacement_state.get("stopped") or target_key in socket_kicked:
-                        return False
-                    base_set = replacement_state["base_enqueued_by_socket"].setdefault(ws_key, set())
-                    replacement_set = replacement_state["replacement_enqueued_by_socket"].setdefault(ws_key, set())
-                    if is_replacement:
-                        if target_key in base_set or target_key in replacement_set:
+            async with sequential_send_lock:
+                ws_key = str(ws_name).strip().casefold()
+                async with replacement_state["lock"]:
+                    async with enqueue_lock:
+                        socket_kicked = replacement_state.get("kicked_by_socket", {}).get(ws_key, set())
+                        if replacement_state.get("stopped") or target_key in socket_kicked:
                             return False
-                        replacement_set.add(target_key)
-                    else:
-                        # Once reserved as a replacement, the normal controller
-                        # must not enqueue the same target a second time.
-                        if target_key in replacement_state["claimed"]:
-                            return False
-                        base_set.add(target_key)
-                    await queue.put((room, target, kick_limit_per_ws,
-                                     serialized_payload, result_future, job_id,
-                                     replacement_state))
-            return await result_future
+                        base_set = replacement_state["base_enqueued_by_socket"].setdefault(ws_key, set())
+                        replacement_set = replacement_state["replacement_enqueued_by_socket"].setdefault(ws_key, set())
+                        if is_replacement:
+                            if target_key in base_set or target_key in replacement_set:
+                                return False
+                            replacement_set.add(target_key)
+                        else:
+                            if target_key in replacement_state["claimed"]:
+                                return False
+                            base_set.add(target_key)
+                        await queue.put((room, target, kick_limit_per_ws,
+                                         serialized_payload, result_future, job_id,
+                                         replacement_state))
+                return await result_future
         except asyncio.CancelledError:
             if not result_future.done():
                 result_future.cancel()
@@ -1578,22 +1578,19 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
 
     async def _fanout_socket_group(group, target, serialized_payload, is_replacement=False,
                                   delay_socket_override=None):
-        """Dispatch one WS group using its configured Socket Apply cadence."""
+        """Send to sockets one-by-one; Socket Apply controls delay cadence."""
         socket_interval = max(0, delay_socket if delay_socket_override is None else delay_socket_override) / 1000.0
         sent_count = 0
-        for shard_start in range(0, len(group), socket_apply_interval):
+        for socket_index, (name, ws) in enumerate(group, start=1):
             if replacement_state.get("stopped"):
                 break
-            shard = group[shard_start:shard_start + socket_apply_interval]
-            shard_results = await asyncio.gather(
-                *(send_direct(name, ws, target, serialized_payload,
-                              is_replacement=is_replacement)
-                  for name, ws in shard),
-                return_exceptions=True,
-            )
-            sent_count += sum(1 for result in shard_results if result is True)
-            has_next_shard = shard_start + socket_apply_interval < len(group)
-            if socket_interval and has_next_shard and not replacement_state.get("stopped"):
+            result = await send_direct(name, ws, target, serialized_payload,
+                                       is_replacement=is_replacement)
+            sent_count += 1 if result is True else 0
+            has_next_socket = socket_index < len(group)
+            if (has_next_socket and socket_interval
+                    and socket_index % socket_apply_interval == 0
+                    and not replacement_state.get("stopped")):
                 await asyncio.sleep(socket_interval)
         return sent_count
 
@@ -1754,8 +1751,8 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
         if not eligible_sockets:
             return 0
 
-        # Prepare payloads before starting this global phase. Preparation is
-        # parallel per WS; transport remains one shared sender per WS.
+        # Preparation may run concurrently; actual transport is strictly
+        # sequential across all sockets for this job.
         await asyncio.gather(
             *(prepare_targets_for_ws(ws) for _, ws in eligible_sockets)
         )
@@ -1790,26 +1787,28 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
             for target_index, target in enumerate(targets):
                 if replacement_state.get("stopped"):
                     break
-                for shard_start in range(0, len(active_sockets), socket_apply_interval):
+                # Strict sequential dispatch: finish one socket before the next.
+                # Socket Apply controls how many sockets run between Delay Socket pauses.
+                for socket_index, (name, ws) in enumerate(active_sockets, start=1):
                     if replacement_state.get("stopped"):
                         break
-                    shard = active_sockets[shard_start:shard_start + socket_apply_interval]
-                    sends = [
-                        send_direct(name, ws, target, get_serialized_kick_payload(target))
-                        for name, ws in shard
-                        if ws is not None and not ws.closed
-                    ]
-                    if sends:
-                        results = await asyncio.gather(*sends, return_exceptions=True)
-                        for result in results:
-                            if isinstance(result, Exception):
-                                print(
-                                    f"[KICK GLOBAL SEND ERROR] job={job_id} "
-                                    f"phase={phase_index} target={target!r}: {result!r}",
-                                    flush=True,
-                                )
-                    has_next_shard = shard_start + socket_apply_interval < len(active_sockets)
-                    if has_next_shard and socket_delay_ms and not replacement_state.get("stopped"):
+                    if ws is None or ws.closed:
+                        continue
+                    try:
+                        await send_direct(name, ws, target, get_serialized_kick_payload(target))
+                    except Exception as exc:
+                        print(
+                            f"[KICK SEQUENTIAL SEND ERROR] job={job_id} "
+                            f"phase={phase_index} socket={name!r} target={target!r}: {exc!r}",
+                            flush=True,
+                        )
+                    has_next_socket = any(
+                        next_ws is not None and not next_ws.closed
+                        for _, next_ws in active_sockets[socket_index:]
+                    )
+                    if (has_next_socket and socket_delay_ms
+                            and socket_index % socket_apply_interval == 0
+                            and not replacement_state.get("stopped")):
                         await asyncio.sleep(socket_delay_ms / 1000.0)
 
                 # Target Apply is a single global batch boundary across all WS.
@@ -1851,6 +1850,7 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
     finally:
         # Prevent late upstream events from scheduling replacements while the
         # job is finishing; shared writers remain alive for other jobs.
+        was_stopped = bool(replacement_state.get("stopped"))
         replacement_state["stopped"] = True
         # Shared per-WS writers outlive individual KickAll jobs and are closed
         # only when their upstream WebSocket is unregistered.
@@ -1858,9 +1858,9 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
             "type": "kick.job.finished",
             "jobId": job_id,
             "room": room,
-            "stopped": bool(replacement_state.get("stopped")),
+            "stopped": was_stopped,
             "loopsCompleted": global_loops_completed,
-            "mode": "global-loop-target-batches-socket-shards-shared-queue-single-writer",
+            "mode": "sequential-global-target-socket-order-shared-queue-single-writer",
         })
         job_key = (session_id, room_key)
         active_jobs = ACTIVE_KICK_JOBS.get(job_key, [])
