@@ -1777,9 +1777,12 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
             if ws is not None and not ws.closed
         ]
         last_loop = 0
+        rotation_offset = 0
 
-        # This is the sole loop counter for the entire WS group. All sockets
-        # receive the same target position before the global loop advances.
+        # One global loop counter is shared by the entire WS group. The first
+        # socket rotates once per target, so a fixed list order cannot keep
+        # giving WS1 the first dispatch. Closed sockets are filtered before
+        # each target and the rotation remains stable across global loops.
         for loop_no in range(1, loops + 1):
             if replacement_state.get("stopped"):
                 break
@@ -1787,9 +1790,21 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
             for target_index, target in enumerate(targets):
                 if replacement_state.get("stopped"):
                     break
-                # Strict sequential dispatch: finish one socket before the next.
-                # Socket Apply controls how many sockets run between Delay Socket pauses.
-                for socket_index, (name, ws) in enumerate(active_sockets, start=1):
+                current_sockets = [
+                    (name, ws) for name, ws in active_sockets
+                    if ws is not None and not ws.closed
+                ]
+                if not current_sockets:
+                    break
+                start_at = rotation_offset % len(current_sockets)
+                ordered_sockets = (
+                    current_sockets[start_at:] + current_sockets[:start_at]
+                )
+                rotation_offset = (start_at + 1) % len(current_sockets)
+
+                # Strict sequential dispatch, but the first WS rotates for
+                # every target. Socket Apply still controls pause intervals.
+                for socket_index, (name, ws) in enumerate(ordered_sockets, start=1):
                     if replacement_state.get("stopped"):
                         break
                     if ws is None or ws.closed:
@@ -1804,7 +1819,7 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
                         )
                     has_next_socket = any(
                         next_ws is not None and not next_ws.closed
-                        for _, next_ws in active_sockets[socket_index:]
+                        for _, next_ws in ordered_sockets[socket_index:]
                     )
                     if (has_next_socket and socket_delay_ms
                             and socket_index % socket_apply_interval == 0
@@ -1860,7 +1875,7 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
             "room": room,
             "stopped": was_stopped,
             "loopsCompleted": global_loops_completed,
-            "mode": "sequential-global-target-socket-order-shared-queue-single-writer",
+            "mode": "sequential-global-round-robin-target-socket-order-shared-queue-single-writer",
         })
         job_key = (session_id, room_key)
         active_jobs = ACTIVE_KICK_JOBS.get(job_key, [])
