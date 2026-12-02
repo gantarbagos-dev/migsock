@@ -72,8 +72,7 @@ and is not increased or bypassed by the worker pool.
 ### Penerapan batch Target dan Socket
 
 - Backend memakai satu global loop controller untuk seluruh WebSocket pada fase yang sedang berjalan; tidak ada lagi satu loop target independen untuk setiap WS.
-- `Target Apply` (`targetApplyEvery`) dihitung sekali secara global: setelah setiap N posisi target, semua WS pada shard yang sedang dijadwalkan menyelesaikan target tersebut, lalu controller menunggu `Delay Target` sebelum maju ke batch target berikutnya.
+- Sistem KickAll menggunakan batch tetap berukuran 1 target. Semua WebSocket menyelesaikan target pada batch tersebut sebelum controller menunggu `Delay Batch` (ms) lalu melanjutkan ke target berikutnya.
 - `Socket Apply` (`socketApplyEvery`) membagi WS aktif menjadi shard berisi maksimal N socket. Untuk setiap target, satu shard menyelesaikan pengiriman ke seluruh WS di dalamnya sebelum controller menunggu `Delay Socket` dan melanjutkan ke shard berikutnya.
-- Pada Split Socket, satu controller global menjalankan Group 1 terlebih dahulu. Countdown split berjalan bersamaan; Group 2 dimulai setelah Group 1 selesai dan timer split terpenuhi. Group 2 memakai `Delay Socket Split` serta `Delay Target Split`.
 - Fanout replacement tetap memakai shared sender per WS dan mengikuti pembatasan shard.
 - Semua pengiriman tetap melewati satu shared writer per WebSocket dan rate limiter yang sudah ada. Pengaturan batch tidak menaikkan batas rate.
