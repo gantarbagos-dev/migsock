@@ -310,6 +310,7 @@ input[type="file"],.native-file-picker{display:block!important;position:fixed!im
   .split-delay-row .field input{min-height:33px!important;height:33px!important}
 }
 
+.kick-verified-progress{margin-top:8px;padding:7px 9px;border:1px solid rgba(100,116,139,.18);border-radius:10px;background:rgba(2,6,23,.42)}.kick-verified-head{display:flex;justify-content:space-between;gap:8px;color:#94a3b8;font-size:9px}.kick-verified-head b{color:#e2e8f0}.kick-verified-track{height:5px;margin-top:5px;background:#020617;border-radius:99px;overflow:hidden}.kick-verified-track>div{height:100%;width:0;background:#22c55e;transition:width .12s linear}body.kick-running-ui .panel,body.kick-running-ui .top,body.kick-running-ui .tab-panel.active{animation:none!important}body.kick-running-ui #userList .user-item,body.kick-running-ui #targetList .target-item{animation:none!important;transition:none!important}body.kick-running-ui #userList .user-item:hover,body.kick-running-ui #targetList .target-item:hover{transform:none!important}body.kick-running-ui button{transition:none!important}
 </style>
 
 <style id="suicide-toggle-style">
@@ -831,6 +832,20 @@ document.addEventListener('DOMContentLoaded',()=>{
 })();
 
 </script>
+
+<style id="api-kick-log-style">
+.api-kick-log-panel .section-heading{display:flex;align-items:center;gap:9px}
+.api-kick-log-panel .section-heading>div:nth-child(2){flex:1;min-width:0}
+.api-kick-log-panel .section-heading small{display:block;color:#94a3b8;font-size:10px;margin-top:2px}
+.api-kick-log{height:190px;max-height:32vh;min-height:120px;overflow-y:auto;overscroll-behavior:contain;background:rgba(2,6,23,.72);border:1px solid rgba(100,116,139,.25);border-radius:10px;padding:7px;display:flex;flex-direction:column;gap:5px;scrollbar-width:thin;scrollbar-color:#475569 #0f172a}
+.api-kick-log-entry{padding:6px 7px;border:1px solid rgba(100,116,139,.18);border-radius:7px;background:rgba(15,23,42,.78);font-size:10px;line-height:1.45;overflow-wrap:anywhere}
+.api-kick-log-entry .api-kick-log-meta{display:flex;justify-content:space-between;gap:8px;color:#94a3b8;font-size:9px;margin-bottom:3px}
+.api-kick-log-entry .api-kick-log-type{font-weight:800;color:#7dd3fc}
+.api-kick-log-entry pre{margin:3px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;color:#dbeafe;font:10px/1.4 ui-monospace,SFMono-Regular,monospace}
+.api-kick-log-empty{color:#64748b;text-align:center;padding:30px 8px;font-size:11px}
+.api-kick-log-footer{display:flex;justify-content:space-between;color:#64748b;font-size:9px;margin-top:5px}
+</style>
+
 </head>
 <body>
 <div class="wrap">
@@ -945,6 +960,17 @@ document.addEventListener('DOMContentLoaded',()=>{
   </section>
 
   <section id="panelDuel" class="tab-panel" role="tabpanel">
+  <div class="panel section-card api-kick-log-panel">
+    <div class="section-heading compact-heading">
+      <div class="section-icon">📡</div>
+      <div><strong>API KICK LOG</strong><small>Respons API / event kick yang diterima</small></div>
+      <button type="button" id="clearApiKickLog" class="reset-timer" style="min-height:32px;padding:5px 9px;font-size:11px" title="Hapus riwayat log">CLEAR</button>
+    </div>
+    <div id="apiKickLog" class="api-kick-log" role="log" aria-live="polite" aria-label="Riwayat respons API kick">
+      <div class="api-kick-log-empty">Belum ada respons API kick</div>
+    </div>
+    <div class="api-kick-log-footer"><span id="apiKickLogCount">0 log</span><span>Maksimal 300 baris</span></div>
+  </div>
   <div class="panel section-card room-users-card">
     <div class="lists-grid illustration-lists">
       <div class="list-card user-list-card">
@@ -1007,6 +1033,10 @@ document.addEventListener('DOMContentLoaded',()=>{
         <button id="suicideToggle" type="button" onclick="toggleSuicide()" class="suicide-toggle suicide-off" title="Suicide OFF; 0/3 username" aria-pressed="false" aria-label="Suicide OFF; 0 of 3 usernames processed">☠️ OFF</button>
         <button id="kickAll" class="danger kickall-side" type="button"><span class="kick-btn-icon" aria-hidden="true">🎯</span><span>KICK ALL</span></button>
       </div>
+      <div id="kickVerifiedProgress" class="kick-verified-progress" aria-live="polite" hidden>
+        <div class="kick-verified-head"><span>Target terkonfirmasi</span><b id="kickVerifiedText">0/0</b></div>
+        <div class="kick-verified-track"><div id="kickVerifiedFill"></div></div>
+      </div>
     </div>
   </div>
 
@@ -1033,6 +1063,7 @@ const rows=document.getElementById("rows"),roomEl=document.getElementById("room"
 let confirmedKickedTargets=new Set();let kickRunning=false;let troopResetGeneration=0;let roomBatchGeneration=0;let kickStatusPollTimer=null;let kickStatusPollBusy=false;
 const SAVE_PREFIX="migsock_config_";
 let participantUsers=[];
+const participantRowsByKey=new Map();
 let participantBySocket=Array.from({length:N},()=>[]);
 // Central frontend state: socket events update state first, then the UI is
 // rendered only for the affected/settled portion. This keeps realtime event
@@ -1138,25 +1169,6 @@ function toggleSuicide(){
   renderSuicideToggle();
   log(0,`SUICIDE ${suicideEnabled?"ON":"OFF"}`);
 }
-// Cache serialized room.kick payloads by room + target so repeated sends
-// reuse the exact same compact JSON string instead of serializing per socket.
-const duelKickPayloadCache=new Map();
-function getDuelKickPayload(room,target){
-  const key=JSON.stringify([room,target]);
-  let payload=duelKickPayloadCache.get(key);
-  if(payload!==undefined){
-    duelKickPayloadCache.delete(key);
-    duelKickPayloadCache.set(key,payload);
-    return payload;
-  }
-  payload=JSON.stringify({type:"room.kick",room,target_username:target});
-  duelKickPayloadCache.set(key,payload);
-  if(duelKickPayloadCache.size>100){
-    const oldestKey=duelKickPayloadCache.keys().next().value;
-    duelKickPayloadCache.delete(oldestKey);
-  }
-  return payload;
-}
 function sendSerializedRoomKick(i,payload){
   const c=clients[i];
   if(!c.ws||c.ws.readyState!==WebSocket.OPEN){log(i,"Socket belum OPEN");return false;}
@@ -1191,7 +1203,7 @@ function triggerSuicideFromVote(msg){
   if(suicideTriggeredKeys.has(key))return;
   suicideTriggeredKeys.add(key);
   let sent=0;
-  const kickPayload=getDuelKickPayload(room,matchedUsername);
+  const kickPayload=JSON.stringify({type:"room.kick",room,target_username:matchedUsername});
   for(let i=0;i<N;i++){
     if(clients[i].loggedIn&&clients[i].ws?.readyState===WebSocket.OPEN){
       if(sendSerializedRoomKick(i,kickPayload))sent++;
@@ -1204,6 +1216,7 @@ function triggerSuicideFromVote(msg){
 
 function dispatchSocketEvent(m,i){
   if(!m||typeof m!=="object")return;
+  captureApiKickResponse(m,i);
   appState.eventSeq++;
   appState.lastEventAt=performance.now();
   if(m.type==="kick.split.countdown"){
@@ -1224,7 +1237,7 @@ function dispatchSocketEvent(m,i){
     return;
   }
   if(suicideEnabled&&isVoteStartedKickEvent(m))triggerSuicideFromVote(m);
-  if(m.type==="kick.target.confirmed"){removeConfirmedKickedTarget(m.target_username);return}
+  if(m.type==="kick.target.confirmed"){updateKickVerifiedProgress(m.target_username);removeConfirmedKickedTarget(m.target_username);return}
   if(m.type==="kick.socket.started"){
     // Backend is authoritative: this marks the socket group that is currently
     // processing the complete Target list.
@@ -1261,7 +1274,7 @@ function dispatchSocketEvent(m,i){
     resetSplitCountdownDisplay();
     return;
   }
-  if(isConfirmedKickEvent(m)){removeConfirmedKickedTarget(kickEventData(m).target);return}
+  if(isConfirmedKickEvent(m)){updateKickVerifiedProgress(kickEventData(m).target);removeConfirmedKickedTarget(kickEventData(m).target);return}
   if(m.type==="proxy.error"){
     const c=clients[i], detail=m.data?.message||"unknown";
     log(i,"PROXY ERROR: "+detail);
@@ -1448,7 +1461,59 @@ function resetCountdownTimer(){
   log(0,'Reset countdown diminta ke backend');
 }
 
-function log(i,m){/* UI log removed */}
+function log(i,m){
+  // Keep the existing diagnostic logger lightweight; API kick responses have
+  // their own bounded, scrollable panel below.
+  try{
+    const text=String(m??"");
+    if(/(?:API KICK|room\.kick|kick\.result|KICKALL ERROR|KICKALL diterima|KICKALL dihentikan)/i.test(text)){
+      appendApiKickLog({source:`WS${Number(i)+1||0}`,type:"CLIENT / BACKEND",message:text});
+    }
+  }catch(_){}
+}
+const API_KICK_LOG_LIMIT=300;
+const apiKickLogQueue=[];let apiKickLogFlushTimer=null;
+function appendApiKickLog(item){
+  apiKickLogQueue.push(item);
+  if(apiKickLogFlushTimer!==null)return;
+  apiKickLogFlushTimer=setTimeout(flushApiKickLog,80);
+}
+function flushApiKickLog(){
+  apiKickLogFlushTimer=null;
+  const box=document.getElementById("apiKickLog");if(!box){apiKickLogQueue.length=0;return}
+  const stickToBottom=(box.scrollHeight-box.scrollTop-box.clientHeight)<48;
+  const fragment=document.createDocumentFragment();
+  while(apiKickLogQueue.length){
+    const item=apiKickLogQueue.shift();
+    const row=document.createElement("div");row.className="api-kick-log-entry";
+    const meta=document.createElement("div");meta.className="api-kick-log-meta";
+    const when=document.createElement("span");when.textContent=new Date().toLocaleTimeString("id-ID",{hour12:false});
+    const type=document.createElement("span");type.className="api-kick-log-type";type.textContent=String(item.type||"API EVENT");
+    meta.append(when,type);row.append(meta);
+    const detail=document.createElement("div");detail.textContent=item.source?`${item.source} · ${item.message||""}`:String(item.message||"");row.append(detail);
+    if(item.payload!==undefined){const pre=document.createElement("pre");try{pre.textContent=JSON.stringify(item.payload,null,2)}catch(_){pre.textContent=String(item.payload)}row.append(pre)}
+    fragment.append(row);
+  }
+  box.querySelector(".api-kick-log-empty")?.remove();box.append(fragment);
+  while(box.children.length>API_KICK_LOG_LIMIT)box.firstElementChild.remove();
+  const count=document.getElementById("apiKickLogCount");if(count)count.textContent=`${box.children.length} log`;
+  if(stickToBottom)box.scrollTop=box.scrollHeight;
+}
+function captureApiKickResponse(m,i){
+  const d=m?.data&&typeof m.data==="object"?m.data:m||{};
+  const type=String(m?.type||d?.type||d?.event_type||"");
+  const status=String(d?.status_message||d?.message||d?.status||"");
+  const isKick=/kick/i.test(type)||/kicked from the room|has been kicked|was kicked/i.test(status);
+  if(!isKick)return;
+  appendApiKickLog({source:`WS${Number(i)+1}`,type:type||"KICK RESPONSE",payload:m});
+}
+function clearApiKickLog(){
+  apiKickLogQueue.length=0;if(apiKickLogFlushTimer!==null){clearTimeout(apiKickLogFlushTimer);apiKickLogFlushTimer=null}
+  const box=document.getElementById("apiKickLog");if(!box)return;
+  box.replaceChildren();const empty=document.createElement("div");empty.className="api-kick-log-empty";empty.textContent="Belum ada respons API kick";box.append(empty);
+  const count=document.getElementById("apiKickLogCount");if(count)count.textContent="0 log";
+}
+document.addEventListener("DOMContentLoaded",()=>{document.getElementById("clearApiKickLog")?.addEventListener("click",clearApiKickLog)});
 function status(i,t,c){const e=document.getElementById(`status-${i}`);e.title=t;e.setAttribute("aria-label",t);e.className="status-balloon "+c}
 function formatNominal(value){
   if(value===null||value===undefined||value==="")return "—";
@@ -1553,15 +1618,18 @@ function removeConfirmedKickedTarget(username){
   confirmedKickedTargets.add(key);
   appState.kicked.add(key);
   appState.participants.delete(key);
-  appState.targets.delete(key);
 
-  // Remove the indexed target row directly instead of scanning the full list.
+  // Keep successfully kicked targets visible in TARGETS; mark them instead
+  // of deleting them so the operator can review the completed target list.
   const targetRow=targetRowsByKey.get(key);
-  if(targetRow){targetRow.remove();targetRowsByKey.delete(key);}
-  [...userList.querySelectorAll(".user-item")].forEach(row=>{
-    const value=stateKey(row.dataset.username||row.querySelector("span")?.textContent||row.textContent);
-    if(value===key)row.remove();
-  });
+  if(targetRow){
+    targetRow.classList.add("kicked");
+    targetRow.dataset.kickStatus="kicked";
+    targetRow.setAttribute("aria-label", `${username} - KICKED`);
+    targetRow.title="KICKED — target dipertahankan dalam daftar";
+  }
+  const participantRow=participantRowsByKey.get(key);
+  if(participantRow){participantRow.remove();participantRowsByKey.delete(key)}
 
   if(Array.isArray(participantBySocket)){
     for(let i=0;i<participantBySocket.length;i++){
@@ -1576,7 +1644,7 @@ function removeConfirmedKickedTarget(username){
     const e=document.createElement("div");e.className="empty";e.textContent="Tidak ada participant";userList.appendChild(e);
   }
   updateTargetCount();
-  log(0,`KICKED: ${username} dihapus dari USER dan TARGET; state tersinkron`);
+  log(0,`KICKED: ${username}; tetap disimpan di TARGET, participant disinkronkan`);
   return true;
 }
 
@@ -1809,10 +1877,10 @@ function showUsers(users,auto=true){
   const existing=new Map();
   for(const row of userList.querySelectorAll('.user-item')){
     const key=stateKey(row.dataset.username);
-    if(key)existing.set(key,row);
+    if(key){existing.set(key,row);participantRowsByKey.set(key,row)}
   }
   if(!visible.length){
-    for(const row of existing.values())row.remove();
+    for(const [oldKey,row] of existing){row.remove();participantRowsByKey.delete(oldKey)}
     let empty=userList.querySelector('.empty');
     if(!empty){empty=document.createElement('div');empty.className='empty';userList.appendChild(empty)}
     empty.textContent=uniq.length?'Semua participant sudah dipindahkan ke TARGET':'Tidak ada participant';
@@ -1834,9 +1902,10 @@ function showUsers(users,auto=true){
         cb.onchange=()=>{if(cb.checked)moveUserToTarget(username,row,cb)};
         row.append(cb,label);
       }
+      participantRowsByKey.set(key,row);
       ordered.push(row);
     }
-    for(const row of existing.values())row.remove();
+    for(const [oldKey,row] of existing){row.remove();participantRowsByKey.delete(oldKey)}
     // Move only rows whose position differs; appendChild is a no-op for rows already last.
     let cursor=userList.firstElementChild;
     for(const row of ordered){
@@ -1930,6 +1999,7 @@ async function kickAll(){
   const socketApplyEvery=Math.min(10,Math.max(1,Number(document.getElementById('delaySocketApplyEvery').value)||1));
   const targetApplyEvery=Math.min(10,Math.max(1,Number(document.getElementById('delayTargetApplyEvery').value)||1));
   const cfg={room,targets,loop,socketApplyEvery,targetApplyEvery,delaySocket:Math.max(0,Number(document.getElementById('delaySocket').value)||0),delayTarget:Math.max(0,Number(document.getElementById('delayTarget').value)||0),delaySocketSplit:Math.max(0,Number(document.getElementById('delaySocketSplit').value)||0),delayTargetSplit:Math.max(0,Number(document.getElementById('delayTargetSplit').value)||0),targetOrder:document.getElementById('targetOrder').value||'ascending',split:!!document.getElementById('kickSplit').checked,splitTimerMs:Math.max(0,Math.min(600000,Number(document.getElementById('splitTimerMs').value)||0)),kickLimitPerWs:Math.min(200,Math.max(1,Number(document.getElementById('kickLimitPerWs').value)||200)),};
+  resetKickVerifiedProgress(targets.length);
   log(0,`KICKALL mulai: ${targets.length} target | Split=${cfg.split?'ON (WS1-5 lalu WS6-10)':'OFF'} | Delay Socket setiap ${socketApplyEvery} socket | Delay Target setiap ${targetApplyEvery} target | Loop=${cfg.loop} | delaySocket=${cfg.delaySocket}ms | delayTarget=${cfg.delayTarget}ms | textbox=${cfg.kickLimitPerWs}; batas efektif maksimal ${Math.max(0,cfg.kickLimitPerWs-1)}/500ms/WS`);
   await syncBackendAutoConfig(true);
   const resetGeneration=troopResetGeneration;
@@ -1985,6 +2055,9 @@ function startKickStatusPolling(){
       if(!r.ok)return;
       const d=await r.json();
       if(d.ok!==true)return;
+      if(d.progress && Number.isFinite(Number(d.progress.total))){
+        renderBackendKickProgress(Number(d.progress.confirmed)||0, Number(d.progress.total)||0);
+      }
       if(d.running){
         if(!kickRunning){kickRunning=true;setKickButtonState(true);}
       }else if(kickRunning){
@@ -1999,8 +2072,28 @@ function startKickStatusPolling(){
   void poll();
   kickStatusPollTimer=setInterval(poll,1500);
 }
+let kickVerifiedTotal=0;const kickVerifiedKeys=new Set();
+function resetKickVerifiedProgress(total=0){
+  kickVerifiedTotal=Math.max(0,Number(total)||0);kickVerifiedKeys.clear();
+  const panel=document.getElementById("kickVerifiedProgress");if(panel)panel.hidden=kickVerifiedTotal===0;
+  updateKickVerifiedProgress();
+}
+function renderBackendKickProgress(done,total){
+  kickVerifiedTotal=Math.max(0,Number(total)||0);
+  const confirmed=Math.min(kickVerifiedTotal,Math.max(0,Number(done)||0));
+  const panel=document.getElementById("kickVerifiedProgress");if(panel)panel.hidden=kickVerifiedTotal===0;
+  const text=document.getElementById("kickVerifiedText"),fill=document.getElementById("kickVerifiedFill");
+  if(text)text.textContent=`${confirmed}/${kickVerifiedTotal}`;
+  if(fill)fill.style.width=(kickVerifiedTotal?confirmed/kickVerifiedTotal*100:0)+"%";
+}
+function updateKickVerifiedProgress(username){
+  if(username){const key=stateKey(username);if(key)kickVerifiedKeys.add(key)}
+  const done=Math.min(kickVerifiedTotal,kickVerifiedKeys.size);
+  renderBackendKickProgress(done,kickVerifiedTotal);
+}
 function setKickButtonState(running){
   const b=document.getElementById("kickAll");
+  document.body.classList.toggle("kick-running-ui",!!running);
   if(!b)return;
   b.textContent=running?"STOP KICK":"KICK ALL";
   b.classList.toggle("danger",!running);
@@ -2656,7 +2749,7 @@ document.getElementById("headerLogout").onclick=async function(){
     button.disabled=false;
     alert(error.message||"Logout panel gagal. Silakan coba lagi.");
   }
-};document.getElementById("loginBank").onclick=loginBank;document.getElementById("logoutBank").onclick=logoutBank;document.getElementById("flatButton").onclick=flatAll;document.getElementById("evenOutTroopButton").onclick=evenOutTroopBalances;document.getElementById("loginAll").onclick=loginAll;document.getElementById("logoutAll").onclick=logoutAll;document.getElementById("enterAll").onclick=enterAll;document.getElementById("leaveAll").onclick=leaveAll;document.getElementById("generateTroop").onclick=generateTroop;document.getElementById("setPass").onclick=setPass;document.getElementById("listRoom").onclick=listUser;document.getElementById("saveConfig").onclick=saveConfig;document.getElementById("loadConfig").onclick=loadConfig;document.getElementById("clearTarget").onclick=clearTargets;document.getElementById("kickAll").onclick=kickAll;document.getElementById("saveSet").onclick=saveKickSet;document.getElementById("loadSet").onclick=loadKickSet;document.getElementById("resetCountdown").onclick=resetCountdownTimer;document.getElementById("splitTimerMs").addEventListener("input",()=>{if(!splitCountdownDeadline)resetSplitCountdownDisplay()});resetSplitCountdownDisplay();document.getElementById("kickSplit").addEventListener("change",()=>{const enabled=document.getElementById("kickSplit").checked;document.getElementById("splitGroup2Settings").hidden=!enabled;if(!enabled)resetSplitCountdownDisplay();else renderSplitCountdown(Number(document.getElementById("splitTimerMs").value)||0);});document.getElementById("splitGroup2Settings").hidden=!document.getElementById("kickSplit").checked;render();refreshUserList();updateTargetCount();void syncBackendAutoConfig();
+};document.getElementById("loginBank").onclick=loginBank;document.getElementById("logoutBank").onclick=logoutBank;document.getElementById("flatButton").onclick=flatAll;document.getElementById("evenOutTroopButton").onclick=evenOutTroopBalances;document.getElementById("loginAll").onclick=loginAll;document.getElementById("logoutAll").onclick=logoutAll;document.getElementById("enterAll").onclick=enterAll;document.getElementById("leaveAll").onclick=leaveAll;document.getElementById("generateTroop").onclick=generateTroop;document.getElementById("setPass").onclick=setPass;document.getElementById("listRoom").onclick=listUser;document.getElementById("saveConfig").onclick=saveConfig;document.getElementById("loadConfig").onclick=loadConfig;document.getElementById("clearTarget").onclick=clearTargets;document.getElementById("kickAll").onclick=kickAll;document.getElementById("clearApiKickLog")?.addEventListener("click",clearApiKickLog);document.getElementById("saveSet").onclick=saveKickSet;document.getElementById("loadSet").onclick=loadKickSet;document.getElementById("resetCountdown").onclick=resetCountdownTimer;document.getElementById("splitTimerMs").addEventListener("input",()=>{if(!splitCountdownDeadline)resetSplitCountdownDisplay()});resetSplitCountdownDisplay();document.getElementById("kickSplit").addEventListener("change",()=>{const enabled=document.getElementById("kickSplit").checked;document.getElementById("splitGroup2Settings").hidden=!enabled;if(!enabled)resetSplitCountdownDisplay();else renderSplitCountdown(Number(document.getElementById("splitTimerMs").value)||0);});document.getElementById("splitGroup2Settings").hidden=!document.getElementById("kickSplit").checked;render();refreshUserList();updateTargetCount();void syncBackendAutoConfig();
 
 /* Isolated UI preference: no task, WebSocket, timer, or login functions are modified. */
 (function(){
@@ -2963,6 +3056,28 @@ setInterval(()=>void syncBackendAutoConfig(false),5000);
   .split-delay-row .field input{min-height:33px!important;height:33px!important}
 }
 
+
+/* Keep confirmed kicked targets visible and clearly marked. */
+.target-item.kicked{
+  opacity:.78!important;
+  border-color:rgba(34,197,94,.42)!important;
+  border-left-color:#22c55e!important;
+}
+.target-item.kicked:after{
+  content:"KICKED";
+  display:inline-flex;
+  align-items:center;
+  margin-left:auto;
+  padding:3px 7px;
+  border:1px solid rgba(34,197,94,.35);
+  border-radius:999px;
+  color:#86efac;
+  background:rgba(22,101,52,.22);
+  font-size:9px;
+  font-weight:800;
+  letter-spacing:.04em;
+  flex:0 0 auto;
+}
 </style>
 </body>
 </html>
