@@ -38,14 +38,14 @@ Pemeriksaan instalasi:
 
 ## Pengaturan timeout KICK ALL
 
-- `KICK_SEND_TIMEOUT` — batas waktu untuk memperoleh lock pengiriman WebSocket. Timeout ini tidak membatalkan frame yang sudah mulai ditulis, agar pembatalan di tengah frame tidak merusak koneksi. Default `0.1` detik (100 ms); nilai yang diterima `0.1`–`30` detik.
+- `KICK_SEND_TIMEOUT` — batas waktu untuk memperoleh lock pengiriman WebSocket. Timeout ini tidak membatalkan frame yang sudah mulai ditulis, agar pembatalan di tengah frame tidak merusak koneksi. Default `0.04` detik (40 ms); nilai yang diterima `0.04`–`30` detik.
 - Timeout ini **bukan** waktu tunggu konfirmasi target benar-benar keluar dari room. Konfirmasi tetap bergantung pada event upstream (`room.participant.kicked` / event sejenis), dan controller saat ini tidak menunggu event tersebut per target.
 - Batas rate tetap `200` percobaan per WebSocket dalam jendela `500` ms, kecuali nilai per job lebih rendah.
 
 Contoh override saat menjalankan:
 
 ```bash
-KICK_SEND_TIMEOUT=0.1 ./start.sh
+KICK_SEND_TIMEOUT=0.04 ./start.sh
 ```
 
 ## Timer Auto KICK ALL dari Developer MIG33 API
@@ -72,7 +72,8 @@ and is not increased or bypassed by the worker pool.
 ### Penerapan batch Target dan Socket
 
 - Backend memakai satu global loop controller untuk seluruh WebSocket pada fase yang sedang berjalan; tidak ada lagi satu loop target independen untuk setiap WS.
-- Sistem KickAll menggunakan batch tetap berukuran 1 target. Semua WebSocket menyelesaikan target pada batch tersebut sebelum controller menunggu `Delay Batch` (ms) lalu melanjutkan ke target berikutnya.
+- `Target Apply` (`targetApplyEvery`) dihitung sekali secara global: setelah setiap N posisi target, semua WS pada shard yang sedang dijadwalkan menyelesaikan target tersebut, lalu controller menunggu `Delay Target` sebelum maju ke batch target berikutnya.
 - `Socket Apply` (`socketApplyEvery`) membagi WS aktif menjadi shard berisi maksimal N socket. Untuk setiap target, satu shard menyelesaikan pengiriman ke seluruh WS di dalamnya sebelum controller menunggu `Delay Socket` dan melanjutkan ke shard berikutnya.
+- Pada Split Socket, satu controller global menjalankan Group 1 terlebih dahulu. Countdown split berjalan bersamaan; Group 2 dimulai setelah Group 1 selesai dan timer split terpenuhi. Group 2 memakai `Delay Socket Split` serta `Delay Target Split`.
 - Fanout replacement tetap memakai shared sender per WS dan mengikuti pembatasan shard.
 - Semua pengiriman tetap melewati satu shared writer per WebSocket dan rate limiter yang sudah ada. Pengaturan batch tidak menaikkan batas rate.
