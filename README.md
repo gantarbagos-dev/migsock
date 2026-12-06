@@ -38,14 +38,14 @@ Pemeriksaan instalasi:
 
 ## Pengaturan timeout KICK ALL
 
-- `KICK_SEND_TIMEOUT` — batas waktu untuk memperoleh lock pengiriman WebSocket. Timeout ini tidak membatalkan frame yang sudah mulai ditulis, agar pembatalan di tengah frame tidak merusak koneksi. Default `0.04` detik (40 ms); nilai yang diterima `0.04`–`30` detik.
+- `KICK_SEND_TIMEOUT` — batas waktu untuk memperoleh lock pengiriman WebSocket. Timeout ini tidak membatalkan frame yang sudah mulai ditulis, agar pembatalan di tengah frame tidak merusak koneksi. Default `0.1` detik (100 ms); nilai yang diterima `0.1`–`30` detik.
 - Timeout ini **bukan** waktu tunggu konfirmasi target benar-benar keluar dari room. Konfirmasi tetap bergantung pada event upstream (`room.participant.kicked` / event sejenis), dan controller saat ini tidak menunggu event tersebut per target.
 - Batas rate tetap `200` percobaan per WebSocket dalam jendela `500` ms, kecuali nilai per job lebih rendah.
 
 Contoh override saat menjalankan:
 
 ```bash
-KICK_SEND_TIMEOUT=0.04 ./start.sh
+KICK_SEND_TIMEOUT=0.1 ./start.sh
 ```
 
 ## Timer Auto KICK ALL dari Developer MIG33 API
@@ -58,12 +58,16 @@ KICK_SEND_TIMEOUT=0.04 ./start.sh
 - Browser hanya menampilkan update countdown dari backend; event mentah dari upstream tidak lagi memulai timer lokal.
 
 
-### On-demand kick payload serialization + single sender per WebSocket
+### Multi-worker preparation + single sender per WebSocket
 
-Kick payloads are serialized on demand for each send and are not retained in a
-frontend or backend payload cache. The existing bounded per-WS FIFO queue
-(capacity 256), exactly one shared writer per WebSocket, and per-WS
-rolling-window limiter remain in place.
+Each WebSocket phase now prepares its target payloads through its own bounded
+worker pool (4 workers per WS, preparation queue capacity 128). Workers only
+validate/normalize target text and serialize the outbound payload; they do not
+write to the WebSocket. Once preparation is complete, the existing bounded
+per-WS FIFO queue (capacity 256) and exactly one shared writer perform all
+network sends. The existing per-WS rolling-window limiter remains authoritative
+and is not increased or bypassed by the worker pool.
+
 
 ### Penerapan batch Target dan Socket
 
@@ -73,11 +77,3 @@ rolling-window limiter remain in place.
 - Pada Split Socket, satu controller global menjalankan Group 1 terlebih dahulu. Countdown split berjalan bersamaan; Group 2 dimulai setelah Group 1 selesai dan timer split terpenuhi. Group 2 memakai `Delay Socket Split` serta `Delay Target Split`.
 - Fanout replacement tetap memakai shared sender per WS dan mengikuti pembatasan shard.
 - Semua pengiriman tetap melewati satu shared writer per WebSocket dan rate limiter yang sudah ada. Pengaturan batch tidak menaikkan batas rate.
-
-## Optimasi render UI (2026-12-03)
-- Log respons API Kick kini dikumpulkan dalam batch singkat sebelum DOM diperbarui; batas 300 entri tetap dipertahankan.
-- Auto-scroll log hanya berjalan jika pengguna memang sedang berada dekat bagian bawah log.
-- Baris participant diindeks berdasarkan username sehingga penghapusan target terkonfirmasi tidak perlu memindai seluruh elemen DOM.
-- Animasi/transisi dekoratif dinonaktifkan selama Kick All aktif untuk mengurangi beban paint/layout di perangkat mobile.
-- Indikator progres menampilkan jumlah target unik yang sudah mendapat konfirmasi backend/API. Angka ini adalah konfirmasi aktual, bukan estimasi jumlah paket yang dikirim.
-- Algoritma pengiriman Kick, antrean, lock, urutan target, delay, rate limit, dan backend tidak diubah.

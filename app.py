@@ -442,13 +442,13 @@ KICK_WINDOW_SECONDS = 0.5
 KICK_LIMIT_LABEL = f"{KICK_MAX_PER_WINDOW}/socket/500ms"
 # Prevent a stalled upstream WebSocket send from blocking KICKALL indefinitely.
 try:
-    KICK_SEND_TIMEOUT = float(os.environ.get("KICK_SEND_TIMEOUT", "0.04"))
+    KICK_SEND_TIMEOUT = float(os.environ.get("KICK_SEND_TIMEOUT", "0.1"))
 except (TypeError, ValueError):
-    KICK_SEND_TIMEOUT = 0.04
-# 40ms lock-acquisition timeout for KICK sends. Under contention this can
-# cause a send to be skipped if the lock is not acquired in time.
-if not 0.04 <= KICK_SEND_TIMEOUT <= 30.0:
-    KICK_SEND_TIMEOUT = 0.04
+    KICK_SEND_TIMEOUT = 0.1
+# 100ms lock-acquisition timeout requested for KICK sends. This is deliberately
+# short; under network or scheduler contention it can cause a send to be skipped.
+if not 0.1 <= KICK_SEND_TIMEOUT <= 30.0:
+    KICK_SEND_TIMEOUT = 0.1
 BROWSER_EVENT_TIMEOUT = float(os.environ.get("BROWSER_EVENT_TIMEOUT", "0.05"))
 
 DOWNLOAD_DIRS = [
@@ -1380,29 +1380,16 @@ async def kick_loop(request):
 
 @require_auth
 async def kick_status(request):
-    """Return authoritative KICK ALL activity and API-confirmed progress."""
+    """Return authoritative active KICK ALL state for the current account."""
     session_id = request.get("session_id")
     active_jobs = []
-    progress_total = 0
-    progress_done = 0
     for (owner_id, room_key), handles in list(ACTIVE_KICK_TASK_HANDLES.items()):
         if owner_id != session_id:
             continue
         for job_id, task in list(handles.items()):
-            if task is None or task.done():
-                continue
-            state = next((item for item in ACTIVE_KICK_JOBS.get((owner_id, room_key), [])
-                          if isinstance(item, dict) and item.get("jobId") == job_id), None)
-            targets = state.get("targets", []) if state else []
-            kicked = state.get("kicked", set()) if state else set()
-            total = len(targets)
-            done = min(total, len(kicked))
-            progress_total += total
-            progress_done += done
-            active_jobs.append({"jobId": job_id, "room": room_key,
-                                "targets": total, "confirmed": done})
-    return json_response({"ok": True, "running": bool(active_jobs), "jobs": active_jobs,
-                          "progress": {"total": progress_total, "confirmed": progress_done}})
+            if task is not None and not task.done():
+                active_jobs.append({"jobId": job_id, "room": room_key})
+    return json_response({"ok": True, "running": bool(active_jobs), "jobs": active_jobs})
 
 async def _run_kick_job(job_id, session_id, room, targets, socket_entries, loops, kick_limit_per_ws, delay_socket, socket_apply_every, target_apply_every, delay_target, delay_socket_split=None, delay_target_split=None, split=False, split_timer_ms=3000):
     # Keep worker failures observable by the frontend instead of leaving a
@@ -1430,6 +1417,80 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
     delay_socket_split = delay_socket if delay_socket_split is None else max(0, int(delay_socket_split))
     delay_target_split = delay_target if delay_target_split is None else max(0, int(delay_target_split))
     room_key = _norm_room_key(room)
+    # Cache is deliberately scoped to this kick job/session. It avoids sharing
+    # payloads across users while allowing loop/replacement fan-out to reuse the
+    # same serialized room.kick message for the same target.
+    kick_payload_cache = {}
+
+    def get_serialized_kick_payload(target):
+        cache_key = (str(room), str(target))
+        serialized = kick_payload_cache.get(cache_key)
+        if serialized is None:
+            serialized = json_dumps({
+                "type": "room.kick",
+                "room": room,
+                "target_username": target,
+            })
+            kick_payload_cache[cache_key] = serialized
+        return serialized
+
+    # Per-WS preparation pool: workers validate/serialize target payloads in
+    # parallel, while the existing shared writer remains the only WS sender.
+    # This deliberately does not raise or bypass the per-WS rate limiter.
+    PREP_WORKERS_PER_WS = 4
+    PREP_QUEUE_MAXSIZE = 128
+    prepared_payloads_by_socket = {}
+    prepared_sockets = set()
+
+    async def prepare_targets_for_ws(ws):
+        wsid = id(ws)
+        if wsid in prepared_sockets:
+            return
+        prep_queue = asyncio.Queue(maxsize=PREP_QUEUE_MAXSIZE)
+        prepared = {}
+        worker_count = min(PREP_WORKERS_PER_WS, max(1, len(targets)))
+
+        async def prep_worker(worker_no):
+            while True:
+                target = await prep_queue.get()
+                try:
+                    if target is None:
+                        return
+                    target_text = str(target or '').strip()
+                    target_key = target_text.casefold()
+                    if not target_text or not target_key:
+                        continue
+                    try:
+                        prepared[target_key] = get_serialized_kick_payload(target_text)
+                    except Exception as exc:
+                        print(
+                            f"[KICK PREP ERROR] job={job_id} ws={wsid} "
+                            f"worker={worker_no} target={target_text!r}: {exc!r}",
+                            flush=True,
+                        )
+                finally:
+                    prep_queue.task_done()
+
+        workers = [
+            asyncio.create_task(prep_worker(i + 1), name=f"kick-prep-{job_id}-{wsid}-{i + 1}")
+            for i in range(worker_count)
+        ]
+        try:
+            for target in targets:
+                await prep_queue.put(target)
+            for _ in workers:
+                await prep_queue.put(None)
+            await prep_queue.join()
+            await asyncio.gather(*workers)
+            prepared_payloads_by_socket[wsid] = prepared
+            prepared_sockets.add(wsid)
+        except BaseException:
+            for worker in workers:
+                if not worker.done():
+                    worker.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
+            raise
+
     # All KickAll jobs share one bounded queue and one writer per upstream WS.
     # This prevents competing job-scoped writers from racing on the same socket.
     socket_queues = {}
@@ -1478,12 +1539,10 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
         target_key = str(target or "").strip().casefold()
         if not target_key or ws is None or ws.closed:
             return False
-        # Build a fresh payload for this send; do not retain/reuse payload cache.
-        serialized_payload = json_dumps({
-            "type": "room.kick",
-            "room": room,
-            "target_username": target,
-        })
+        # Payload preparation may remain concurrent; network sends are serialized.
+        serialized_payload = prepared_payloads_by_socket.get(id(ws), {}).get(target_key)
+        if serialized_payload is None:
+            return False
         queue = socket_queues.get(id(ws))
         enqueue_lock = WS_KICK_ENQUEUE_LOCKS.get(id(ws))
         if queue is None or enqueue_lock is None:
@@ -1546,8 +1605,9 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
                   if not ws.closed and id(ws) in socket_queues]
         if not active:
             return 0
+        serialized_payload = get_serialized_kick_payload(target)
         phase_delay_socket = delay_socket if phase_index == 0 else delay_socket_split
-        return await _fanout_socket_group(active, target, None,
+        return await _fanout_socket_group(active, target, serialized_payload,
                                           is_replacement=is_replacement,
                                           delay_socket_override=phase_delay_socket)
 
@@ -1691,7 +1751,11 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
         if not eligible_sockets:
             return 0
 
-        # Payloads are serialized on demand inside send_direct; no prep cache.
+        # Preparation may run concurrently; actual transport is strictly
+        # sequential across all sockets for this job.
+        await asyncio.gather(
+            *(prepare_targets_for_ws(ws) for _, ws in eligible_sockets)
+        )
         replacement_state["started_phases"].add(phase_index)
         if phase_index > 0:
             # Carry forward replacements received while this Split phase was
@@ -1746,7 +1810,7 @@ async def _run_kick_job_impl(job_id, session_id, room, targets, socket_entries, 
                     if ws is None or ws.closed:
                         continue
                     try:
-                        await send_direct(name, ws, target, None)
+                        await send_direct(name, ws, target, get_serialized_kick_payload(target))
                     except Exception as exc:
                         print(
                             f"[KICK SEQUENTIAL SEND ERROR] job={job_id} "
